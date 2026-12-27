@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.database import PaperAccount, PaperPosition, IntradaySignal
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger("tickerscope.paper")
 
@@ -64,11 +65,12 @@ def place_paper_trade(db: Session, user_id: str, signal: IntradaySignal) -> Pape
     lot_multiplier = acct.balance / BASE_BALANCE
     base_lot = BASE_FOREX_LOT * lot_multiplier
 
-    if signal.symbol.endswith("=X"):
-        # Forex pair: 1 lot = 100,000 units
+    if signal.symbol.endswith("USD=X"):
+        # USD-quoted forex pair: 1 lot = 100,000 units
         quantity = round(base_lot * FOREX_LOT_UNITS, 2)
     else:
-        # Non-forex: equivalent notional ($10K per 0.1 lot)
+        # Everything else, including USDJPY/USDINR whose price is not in dollars
+        # (10,000 units x 150 yen is not a $1.5M position): equivalent notional ($10K per 0.1 lot)
         notional_per_lot = BASE_FOREX_LOT * FOREX_LOT_UNITS  # $10,000
         target_notional = notional_per_lot * lot_multiplier
         quantity = round(target_notional / signal.entry, 4) if signal.entry > 0 else 0
@@ -142,6 +144,8 @@ def resolve_paper_positions(db: Session, symbol: str, df) -> int:
             idx = pd.to_datetime(idx)
         except Exception:
             pass
+    if isinstance(idx, pd.DatetimeIndex) and idx.tz is None:
+        idx = idx.tz_localize("UTC")
 
     closed = 0
     now = datetime.now(timezone.utc)
@@ -163,19 +167,25 @@ def resolve_paper_positions(db: Session, symbol: str, df) -> int:
             if mask.sum() == 0:
                 # No new candles since entry — don't resolve yet
                 continue
-            post_highs = df["high"].values[mask.values]
-            post_lows = df["low"].values[mask.values]
+            post_highs = df["high"].values[mask]
+            post_lows = df["low"].values[mask]
         else:
             # Fallback: use all data (but this may cause same-candle issues)
             post_highs = df["high"].values
             post_lows = df["low"].values
 
-        if pos.direction == "BUY":
-            hit_tp = any(h >= pos.take_profit for h in post_highs)
-            hit_sl = any(l <= pos.stop_loss for l in post_lows)
-        else:
-            hit_tp = any(l <= pos.take_profit for l in post_lows)
-            hit_sl = any(h >= pos.stop_loss for h in post_highs)
+        # Whichever level is touched FIRST closes the trade. Checking "was TP ever
+        # hit" before SL booked trades that had already been stopped out as wins.
+        hit_tp = hit_sl = False
+        for h, l in zip(post_highs, post_lows):
+            if pos.direction == "BUY":
+                hit_sl, hit_tp = l <= pos.stop_loss, h >= pos.take_profit
+            else:
+                hit_sl, hit_tp = h >= pos.stop_loss, l <= pos.take_profit
+            if hit_sl:              # both in one candle: assume the worse outcome
+                hit_tp = False
+            if hit_sl or hit_tp:
+                break
 
         if hit_tp:
             # TP hit
@@ -260,7 +270,9 @@ def get_account_summary(db: Session, user_id: str) -> dict:
 def get_positions(db: Session, user_id: str, status: str | None = None, limit: int = 50) -> list[dict]:
     """Get paper trading positions."""
     query = db.query(PaperPosition).filter(PaperPosition.user_id == user_id)
-    if status:
+    if status == "CLOSED":          # any closed state
+        query = query.filter(PaperPosition.status != "OPEN")
+    elif status:
         query = query.filter(PaperPosition.status == status)
     positions = query.order_by(PaperPosition.entry_time.desc()).limit(limit).all()
 
@@ -274,8 +286,8 @@ def get_positions(db: Session, user_id: str, status: str | None = None, limit: i
             "stop_loss": p.stop_loss,
             "take_profit": p.take_profit,
             "status": p.status,
-            "entry_time": p.entry_time.isoformat() + "Z" if p.entry_time else None,
-            "exit_time": p.exit_time.isoformat() + "Z" if p.exit_time else None,
+            "entry_time": iso_utc(p.entry_time) if p.entry_time else None,
+            "exit_time": iso_utc(p.exit_time) if p.exit_time else None,
             "exit_price": p.exit_price,
             "pnl": p.pnl,
             "pnl_percent": p.pnl_percent,

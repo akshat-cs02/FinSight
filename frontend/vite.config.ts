@@ -1,9 +1,35 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 import path from 'path'
+
+// `npm run build` ships landing.html as index.html and the React app as app.html.
+// Mirror that in dev/preview. Without it "/" served the React app, whose fallback
+// route redirects to "/", so localhost reloaded forever.
+const LANDING = ['/', '/login', '/register']
+const APP = /^\/(dashboard|stocks|predictions|portfolio|news|admin|backtesting)(\/|$)/
+const landingRoutes = (): Plugin => ({
+  name: 'landing-routes',
+  configureServer(server) {
+    server.middlewares.use((req, _res, next) => {
+      const [path, query] = (req.url ?? '').split('?')
+      if (LANDING.includes(path)) req.url = '/landing.html' + (query ? `?${query}` : '')
+      next()
+    })
+  },
+  configurePreviewServer(server) {
+    server.middlewares.use((req, _res, next) => {
+      const path = (req.url ?? '').split('?')[0]
+      if (LANDING.includes(path)) req.url = '/index.html'
+      else if (APP.test(path)) req.url = '/app.html'
+      next()
+    })
+  },
+})
+
 export default defineConfig({
   plugins: [
+    landingRoutes(),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -34,7 +60,8 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: /\/api\/.*/i,
+            // Never store personal data (session, portfolio, ...) in the shared cache
+            urlPattern: /\/api\/(?!auth|admin|portfolio|paper|broker|watchlist|visitor|reports).*/i,
             handler: 'NetworkFirst',
             options: {
               cacheName: 'api-cache',
@@ -73,6 +100,7 @@ export default defineConfig({
         target: 'http://localhost:8888',
         changeOrigin: true,
       },
+      '/ws': { target: 'ws://localhost:8888', ws: true },
     },
   },
   build: {

@@ -8,7 +8,7 @@ because generic English sentiment can miss things like 'surge in costs threatens
 """
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 import yfinance as yf
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
@@ -95,7 +95,7 @@ def _normalize_article(raw: dict, symbol: str = None) -> dict:
     summary = content.get("summary") or content.get("description") or raw.get("summary", "")
     pub_date = content.get("pubDate") or raw.get("providerPublishTime")
     if isinstance(pub_date, int):
-        pub_date = datetime.fromtimestamp(pub_date).isoformat()
+        pub_date = datetime.fromtimestamp(pub_date, tz=timezone.utc).isoformat()
 
     url = ""
     if isinstance(content.get("canonicalUrl"), dict):

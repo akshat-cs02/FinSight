@@ -3,12 +3,18 @@ Configuration management for TickerScope application
 """
 
 from typing import List
+from dotenv import load_dotenv
 from pydantic_settings import BaseSettings
 from pydantic import Field
 import logging
 import os
 
 logger = logging.getLogger(__name__)
+
+# Several modules read os.environ directly (REQUIRE_AUTH, RESEND_API_KEY, ...).
+# pydantic-settings only fills Settings from .env, so export the file as well.
+# Real environment variables always win over the file.
+load_dotenv(".env")
 
 # Insecure placeholder values shipped for local dev. If any of these survive
 # into a production deployment, startup fails loudly (see validate_security()).
@@ -124,6 +130,7 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         case_sensitive = True
+        extra = "ignore"  # .env also holds keys that are not Settings fields
 
     def get_database_url(self) -> str:
         """Get the database URL"""
@@ -180,4 +187,4 @@ settings.validate_security()
 # Ensure required directories exist
 os.makedirs(settings.MODEL_PATH, exist_ok=True)
 os.makedirs(settings.DATA_PATH, exist_ok=True)
-os.makedirs(os.path.dirname(settings.LOG_FILE), exist_ok=True)
+os.makedirs(os.path.dirname(settings.LOG_FILE) or ".", exist_ok=True)

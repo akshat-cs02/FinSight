@@ -44,7 +44,7 @@ export default function IntradaySignals({ market = 'ALL' }: Props) {
     if (!silent) setLoading(true)
     try {
       const data = await signalService.getIntraday()
-      const key = data.map((s) => `${s.symbol}:${s.signal}:${s.confidence}`).join('|')
+      const key = data.map((s) => `${s.symbol}:${s.signal}:${s.confidence}:${s.entry}:${s.sl}:${s.tp}`).join('|')
       if (key !== sigKeyRef.current) {
         sigKeyRef.current = key
         setAllSignals(data)
@@ -155,7 +155,7 @@ export default function IntradaySignals({ market = 'ALL' }: Props) {
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2 sm:gap-3">
           {signals.map((sig) => (
             <div
-              key={sig.id}
+              key={sig.id ?? sig.symbol}
               className={`rounded-lg border p-3 space-y-2 ${
                 sig.signal === 'BUY'
                   ? 'border-emerald-800/60 bg-emerald-950/30'

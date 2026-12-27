@@ -28,6 +28,7 @@ from app.database import IntradaySignal, WatchlistItem, SessionLocal
 from app.services.backtesting_service import get_live_signal, _atr, _rsi, _ema, _fetch_ohlcv
 from app.services.market_data_service import resolve_symbol
 from app.utils.bounded_cache import BoundedCache
+from app.utils.formatting import iso_utc, parse_utc
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,7 @@ def _process_symbol(sym: str, kill_zone: str) -> dict | None:
         if (
             cached["symbol"] == sym
             and cached["strategy"] == strategy
-            and datetime.fromisoformat(cached["generated_at"].rstrip("Z")) >= cutoff
+            and parse_utc(cached["generated_at"]) >= cutoff
         ):
             return cached
 
@@ -226,7 +227,7 @@ def _process_symbol(sym: str, kill_zone: str) -> dict | None:
                 if ml_signal != sig:
                     # ML disagrees with ICT → reduce confidence, but don't block
                     confidence = max(confidence - 15, 0)
-                    logger.debug("ML disagrees with ICT for %s: ICT=%s ML=%s — confidence reduced", sig, sym, ml_signal)
+                    logger.debug("ML disagrees with ICT for %s: ICT=%s ML=%s — confidence reduced", sym, sig, ml_signal)
             elif ml_signal == "HOLD" and confidence < 60:
                 # ML says HOLD and ICT confidence is weak → skip
                 logger.debug("ML says HOLD + weak ICT for %s — skipping", sym)
@@ -267,7 +268,7 @@ def _process_symbol(sym: str, kill_zone: str) -> dict | None:
             "timeframe":    "15M",
             "kill_zone":    kill_zone,
             "htf_bias":     htf_bias,
-            "generated_at": datetime.now(timezone.utc).isoformat() + "Z",
+            "generated_at": iso_utc(),
             "outcome":      "PENDING",
             "is_fallback":  True,
         }
@@ -287,6 +288,10 @@ def _process_symbol(sym: str, kill_zone: str) -> dict | None:
             .first()
         )
         if recent is not None:
+            # Already closed or hidden: no longer an active signal, and too
+            # recent to open the same trade again.
+            if recent.outcome != "PENDING" or recent.is_hidden:
+                return None
             return _signal_row_to_dict(recent)
 
         row = IntradaySignal(
@@ -339,8 +344,9 @@ def _signal_row_to_dict(row: IntradaySignal) -> dict:
         "timeframe":    row.timeframe,
         "kill_zone":    row.kill_zone,
         "htf_bias":     row.htf_bias,
-        "generated_at": row.generated_at.isoformat() + "Z",
+        "generated_at": iso_utc(row.generated_at),
         "outcome":      row.outcome,
+        "outcome_at":   iso_utc(row.outcome_at) if row.outcome_at else None,
         "pnl_r":        row.pnl_r,
         "best_r":       getattr(row, 'best_r', 0.0),
         "is_hidden":    getattr(row, 'is_hidden', False),
@@ -365,6 +371,20 @@ async def _refresh_signals_async() -> None:
     logger.debug("Signal cache refreshed: %d active signals", len(_signals_cache))
 
 
+def _resolve_and_prune() -> None:
+    db = SessionLocal()
+    try:
+        updated = resolve_signal_outcomes(db)
+        if updated:
+            logger.info("Resolved %d signal outcomes", updated)
+        # Periodically prune old expired rows so the table stays bounded.
+        purged = cleanup_old_signals(db, keep_days=30)
+        if purged:
+            logger.info("Pruned %d old expired signals", purged)
+    finally:
+        db.close()
+
+
 async def background_signals_loop() -> None:
     """Infinite loop started in main.py lifespan — refreshes every 6 seconds."""
     await asyncio.sleep(10)  # Let first request be served before heavy yfinance work
@@ -380,15 +400,9 @@ async def background_signals_loop() -> None:
         if resolve_tick >= 3:
             resolve_tick = 0
             try:
-                db = SessionLocal()
-                updated = resolve_signal_outcomes(db)
-                if updated:
-                    logger.info("Resolved %d signal outcomes", updated)
-                # Periodically prune old expired rows so the table stays bounded.
-                purged = cleanup_old_signals(db, keep_days=30)
-                if purged:
-                    logger.info("Pruned %d old expired signals", purged)
-                db.close()
+                # Off the event loop: this downloads candles for every open symbol
+                # and used to freeze all requests while it ran.
+                await asyncio.get_running_loop().run_in_executor(_executor, _resolve_and_prune)
             except Exception as exc:
                 logger.error("Signal outcome resolution error: %s", exc)
         await asyncio.sleep(6)
@@ -410,9 +424,42 @@ def get_cached_signals(extra_symbols: list[str] | None = None) -> list[dict]:
     return _signals_cache
 
 
+def drop_cached_signals(ids: set[int]) -> None:
+    """Remove closed / hidden / deleted signals from the live list right away."""
+    global _signals_cache
+    _signals_cache = [s for s in _signals_cache if s.get("id") not in ids]
+
+
 # Backward-compat wrapper for existing callers
 def generate_intraday_signals(db: Session, extra_symbols: list[str] | None = None) -> list[dict]:
     return get_cached_signals(extra_symbols)
+
+
+BE_TRIGGER_R = 1.5  # Move the stop to breakeven once a trade is this many R in profit
+
+
+def _walk_signal(direction: str, entry: float, sl: float, tp: float,
+                 highs, lows) -> tuple[str, float | None, float]:
+    """
+    Replay candles (oldest first, all from AFTER the entry) through one trade.
+
+    Returns (outcome, pnl_r, best_r). The breakeven stop only applies to candles
+    after the one that earned it. If a candle spans stop and target, the stop wins.
+    """
+    risk = abs(entry - sl) or abs(entry) * 0.01
+    side = 1 if direction == "BUY" else -1
+    stop, stop_r, best_r = sl, -1.0, 0.0
+    for h, l in zip(highs, lows):
+        against, favour = (l, h) if side == 1 else (h, l)
+        if (against - stop) * side <= 0:
+            return "SL_HIT", stop_r, round(best_r, 2)
+        if (favour - tp) * side >= 0:
+            rr = round(abs(tp - entry) / risk, 2)
+            return "TP_HIT", rr, max(round(best_r, 2), rr)
+        best_r = max(best_r, (favour - entry) * side / risk)
+        if best_r >= BE_TRIGGER_R:
+            stop, stop_r = entry, 0.0
+    return "PENDING", None, round(best_r, 2)
 
 
 # ─── Resolve outcomes for PENDING signals ─────────────────────────────────────
@@ -436,16 +483,27 @@ def resolve_signal_outcomes(db: Session) -> int:
         .filter(IntradaySignal.outcome == "PENDING")
         .all()
     )
-    if not pending:
+    # Paper trades have no breakeven stop, so one can outlive its signal. Include
+    # their symbols too, or such a position would stay OPEN forever.
+    from app.database import PaperPosition
+    open_paper: dict[str, datetime] = {}
+    for sym, entered in db.query(PaperPosition.symbol, PaperPosition.entry_time).filter(
+        PaperPosition.status == "OPEN"
+    ):
+        open_paper[sym] = min(entered, open_paper.get(sym, entered))
+    if not pending and not open_paper:
         return 0
 
     # Group signals by symbol to avoid re-fetching data for the same symbol
     symbol_signals: dict[str, list] = {}
     for sig in pending:
         symbol_signals.setdefault(sig.symbol, []).append(sig)
+    for sym in open_paper:
+        symbol_signals.setdefault(sym, [])
 
     now = datetime.now(timezone.utc)
     updated = 0
+    closed_ids: set[int] = set()
 
     for symbol, sigs in symbol_signals.items():
         # Determine the maximum lookback needed across all pending signals
@@ -454,6 +512,9 @@ def resolve_signal_outcomes(db: Session) -> int:
             age = (now - sig.generated_at.replace(tzinfo=timezone.utc)).days
             if age > max_age_days:
                 max_age_days = age
+        if symbol in open_paper:
+            entered = open_paper[symbol].replace(tzinfo=timezone.utc)
+            max_age_days = max(max_age_days, (now - entered).days)
 
         # Choose interval based on how far back we need to look
         # yfinance limits: 15m → 60d, 1h → 730d
@@ -478,7 +539,8 @@ def resolve_signal_outcomes(db: Session) -> int:
 
         highs = df["high"].values
         lows  = df["low"].values
-        close = df["close"].values
+        times = pd.DatetimeIndex(df.index)
+        times = times.tz_localize("UTC") if times.tz is None else times.tz_convert("UTC")
 
         # Resolve paper trading positions for this symbol (only candles after entry)
         try:
@@ -489,85 +551,27 @@ def resolve_signal_outcomes(db: Session) -> int:
         except Exception as exc:
             logger.debug("Paper position resolution skipped for %s: %s", symbol, exc)
 
-        # Trailing SL config
-        BE_TRIGGER_R = 1.5  # Move SL to breakeven when unrealized R >= 1.5
-
         for sig in sigs:
             try:
-                risk = abs(sig.entry - sig.sl)
-                if risk <= 0:
-                    risk = abs(sig.entry * 0.01)  # safety: 1% of price
-
-                # ── Compute best unrealized R from price history ──────────────
-                if sig.signal == "BUY":
-                    best_high = float(max(highs))
-                    worst_low = float(min(lows))
-                    unrealized_r = (best_high - sig.entry) / risk if risk > 0 else 0
-                    worst_r = (worst_low - sig.entry) / risk if risk > 0 else 0
-                else:  # SELL
-                    best_low = float(min(lows))
-                    worst_high = float(max(highs))
-                    unrealized_r = (sig.entry - best_low) / risk if risk > 0 else 0
-                    worst_r = (sig.entry - worst_high) / risk if risk > 0 else 0
-
-                # Update peak R if we've been more profitable this cycle
-                current_best = sig.best_r or 0.0
-                if unrealized_r > current_best:
-                    sig.best_r = round(unrealized_r, 2)
-
-                # ── Trailing SL: move to breakeven if peak R >= BE_TRIGGER_R ──
-                effective_sl = sig.sl
-                if (sig.best_r or 0) >= BE_TRIGGER_R:
-                    effective_sl = sig.entry  # SL moves to breakeven
-
-                # ── Check TP/SL with effective levels ────────────────────────
-                # First-touch wins: credit whichever boundary was reached first
-                # in candle order. The old TP-first check credited a win even
-                # when SL got hit before TP (both any() scans were true) —
-                # inflating the TP_HIT count.
-                tp_idx = None
-                sl_idx = None
-                if sig.signal == "BUY":
-                    for i, (h, l) in enumerate(zip(highs, lows)):
-                        if tp_idx is None and h >= sig.tp:
-                            tp_idx = i
-                        if sl_idx is None and l <= effective_sl:
-                            sl_idx = i
-                        if tp_idx is not None and sl_idx is not None:
-                            break
-                else:
-                    for i, (h, l) in enumerate(zip(highs, lows)):
-                        if tp_idx is None and l <= sig.tp:
-                            tp_idx = i
-                        if sl_idx is None and h >= effective_sl:
-                            sl_idx = i
-                        if tp_idx is not None and sl_idx is not None:
-                            break
-
-                if tp_idx is not None and (sl_idx is None or tp_idx < sl_idx):
-                    sig.outcome    = "TP_HIT"
+                # Only candles that opened AFTER the signal count. Scanning the whole
+                # window let prices from before the signal "hit" its target or stop.
+                after = times > sig.generated_at.replace(tzinfo=timezone.utc)
+                outcome, pnl_r, best_r = _walk_signal(
+                    sig.signal, sig.entry, sig.sl, sig.tp, highs[after], lows[after])
+                sig.best_r = best_r
+                if outcome != "PENDING":
+                    sig.outcome    = outcome
                     sig.outcome_at = now
-                    rr = abs(sig.tp - sig.entry) / risk if risk > 0 else 2.0
-                    sig.pnl_r = round(rr, 2)
-                    updated  += 1
-                elif sl_idx is not None:
-                    sig.outcome    = "SL_HIT"
-                    sig.outcome_at = now
-                    # If SL was moved to breakeven, this is a 0R exit (not -1R)
-                    if abs(effective_sl - sig.entry) < risk * 0.01:  # SL at breakeven
-                        sig.pnl_r = 0.0
-                    else:
-                        sig.pnl_r = -1.0
+                    sig.pnl_r      = pnl_r
+                    closed_ids.add(sig.id)
                     updated += 1
-                else:
-                    # Neither TP nor SL hit — update best_r and leave as PENDING
-                    db.add(sig)
-                    continue
                 db.add(sig)
             except Exception as exc:
                 logger.warning("Signal resolution error for %s (signal #%d): %s", sig.symbol, sig.id, exc)
 
     db.commit()
+    if closed_ids:
+        drop_cached_signals(closed_ids)
     return updated
 
 
@@ -608,7 +612,7 @@ def get_performance_stats(days: int, db: Session) -> dict:
     sl_hit   = sum(1 for r in resolved if r.outcome == "SL_HIT")
     expired  = sum(1 for r in resolved if r.outcome == "EXPIRED")
     # Breakeven exits: SL_HIT where trailing SL moved to entry (pnl_r == 0)
-    be_exit  = sum(1 for r in resolved if r.outcome == "SL_HIT" and (r.pnl_r or -1) == 0.0)
+    be_exit  = sum(1 for r in resolved if r.outcome == "SL_HIT" and r.pnl_r == 0.0)
     real_sl  = sl_hit - be_exit  # actual losing SL hits
     closed   = tp_hit + sl_hit
     win_rate = round(tp_hit / closed * 100, 1) if closed > 0 else 0.0
@@ -906,9 +910,10 @@ def _short_term_signal(symbol: str) -> dict:
 def _sector_relative_strength(symbol: str) -> dict:
     """Compare stock performance vs its sector ETF over 6 months."""
     SECTOR_ETFS = {
-        "XLK": "Technology", "XLF": "Financials", "XLV": "Healthcare",
-        "XLE": "Energy", "XLI": "Industrials", "XLY": "Consumer Disc.",
-        "XLP": "Consumer Staples", "XLU": "Utilities", "XLRE": "Real Estate",
+        # Names as Yahoo spells them ("Financial Services", "Consumer Cyclical", ...)
+        "XLK": "Technology", "XLF": "Financial", "XLV": "Healthcare",
+        "XLE": "Energy", "XLI": "Industrials", "XLY": "Consumer Cyclical",
+        "XLP": "Consumer Defensive", "XLU": "Utilities", "XLRE": "Real Estate",
         "XLB": "Materials", "XLC": "Communication",
     }
     try:
@@ -1082,7 +1087,7 @@ def _long_term_signal(symbol: str) -> dict:
             pb      = info.get("priceToBook")
             roe     = info.get("returnOnEquity")
             de      = info.get("debtToEquity")
-            div_yld = info.get("dividendYield")
+            div_yld = info.get("trailingAnnualDividendYield")  # a fraction, unlike dividendYield
             eps_5y  = info.get("earningsQuarterlyGrowth")
             fc      = info.get("freeCashflow")
             mcap    = info.get("marketCap")
@@ -1305,7 +1310,7 @@ def get_consensus_signal(symbol: str) -> dict:
     # ── 1. ICT Intraday (40%) ─ instant from background cache ────────────────
     ict_sig, ict_conf = "NEUTRAL", 0.0
     for sig in get_cached_signals():
-        if sig["symbol"] == sym and sig["signal"] in ("BUY", "SELL"):
+        if sig["symbol"] in (sym, resolve_symbol(sym)) and sig["signal"] in ("BUY", "SELL"):
             ict_sig  = sig["signal"]
             ict_conf = sig["confidence"]
             break
@@ -1418,7 +1423,7 @@ def get_consensus_signal(symbol: str) -> dict:
     # zero (NEUTRAL bucket) must NOT trigger trades.
     # ASCII-only messages so JSON is safe in cp1252 clients (PowerShell, Excel).
     if label in ("BUY", "STRONG_BUY", "SELL", "STRONG_SELL"):
-        score_norm = abs(master_score) / 100.0
+        score_norm = abs(master_score)   # already normalised to [-1, 1]
         agree_norm = consensus_pct / 100.0
         # Use only the stronger of the two signals — agreement just confirms
         # the score's direction, doesn't independently add edge. We map it to
@@ -1434,9 +1439,7 @@ def get_consensus_signal(symbol: str) -> dict:
         rel = max(0.0, (win_prob - 0.51) / 0.44)
         size_frac = rel * rel * (3 - 2 * rel)        # smoothstep 0..1
         position_size_pct = round((0.50 + size_frac * 1.00), 2)  # 0.50%-1.50%
-        if position_size_pct >= 3.0:
-            position_note = f"Strong edge (win p {win_prob:.2f}, R:R {b:.1f}) - half-Kelly, capped at 5%."
-        elif position_size_pct >= 1.0:
+        if position_size_pct >= 1.0:
             position_note = f"Moderate edge (win p {win_prob:.2f}) - half-Kelly size."
         elif position_size_pct >= 0.5:
             position_note = f"Thin edge (win p {win_prob:.2f}) - size 0.5-1% bankroll."
@@ -1456,7 +1459,7 @@ def get_consensus_signal(symbol: str) -> dict:
         "position_size_pct": position_size_pct,
         "position_note":     position_note,
         "components":        components,
-        "computed_at":       datetime.now(timezone.utc).isoformat() + "Z",
+        "computed_at":       iso_utc(),
     }
     _consensus_cache.set(sym, result)
     return result
@@ -1682,7 +1685,7 @@ def get_multi_horizon_prediction(symbol: str) -> dict:
         "horizons": horizons,
         "overall": overall,
         "regime": regime,
-        "generated_at": datetime.now(timezone.utc).isoformat() + "Z",
+        "generated_at": iso_utc(),
     }
     _horizon_cache.set(sym, result)
     return result
@@ -2033,5 +2036,5 @@ class SignalEngine:
             "order_blocks": obs,
             "fvgs": fvgs,
             "liquidity": liquidity,
-            "generated_at": datetime.now(timezone.utc).isoformat() + "Z",
+            "generated_at": iso_utc(),
         }

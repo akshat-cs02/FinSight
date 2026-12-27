@@ -30,6 +30,8 @@ const SUFFIX_MAP: Record<string, string> = {
 export function guessCurrency(symbol: string): string {
   const s = symbol.toUpperCase()
   if (s.endsWith('-USD')) return 'USD'
+  if (/^[A-Z]{6}=X$/.test(s)) return s.slice(3, 6)   // USDINR=X is priced in INR
+  if (['^NSEI', '^BSESN', '^NSEBANK', 'NIFTY.NS', 'SENSEX.BO'].includes(s)) return 'INR'
   for (const [suffix, cur] of Object.entries(SUFFIX_MAP)) {
     if (s.endsWith(suffix)) return cur
   }

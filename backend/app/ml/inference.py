@@ -83,9 +83,9 @@ def predict_with_uncertainty(
     model_metrics_list: list[dict] = []
 
     if xgb_bundle is not None:
-        xgb_model, xgb_scaler, _, xgb_meta = xgb_bundle
-        expected = getattr(xgb_scaler, "n_features_in_", features.shape[1]) if xgb_scaler else features.shape[1]
-        feats = validate_features(features, expected)
+        xgb_model, xgb_scaler, xgb_cols, xgb_meta = xgb_bundle
+        # `features` is in FEATURE_COLS order; pick the model's own columns.
+        feats = features[:, [FEATURE_COLS.index(c) for c in (xgb_cols or FEATURE_COLS)]]
         row_scaled = xgb_scaler.transform(feats) if xgb_scaler else feats
         xgb_pred = predict_next_xgb(xgb_model, row_scaled)
         predictions.append(("xgb", xgb_pred))

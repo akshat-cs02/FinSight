@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.database import IntradaySignal, WatchlistItem
 from app.services import market_data_service as mds
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def get_watchlist(user_id: int, db: Session) -> list[dict]:
         item = {
             "id":       r.id,
             "symbol":   r.symbol,
-            "added_at": r.added_at.isoformat() + "Z",
+            "added_at": iso_utc(r.added_at),
             "notes":    r.notes,
             "price":    None,
             "change_percent": None,
@@ -53,7 +54,7 @@ def add_to_watchlist(user_id: int, symbol: str, notes: str | None, db: Session) 
         db.add(row)
         db.commit()
         db.refresh(row)
-        return {"id": row.id, "symbol": row.symbol, "added_at": row.added_at.isoformat() + "Z", "notes": row.notes}
+        return {"id": row.id, "symbol": row.symbol, "added_at": iso_utc(row.added_at), "notes": row.notes}
     except IntegrityError:
         db.rollback()
         existing = (
@@ -61,7 +62,7 @@ def add_to_watchlist(user_id: int, symbol: str, notes: str | None, db: Session) 
             .filter(WatchlistItem.user_id == user_id, WatchlistItem.symbol == symbol)
             .first()
         )
-        return {"id": existing.id, "symbol": existing.symbol, "added_at": existing.added_at.isoformat() + "Z", "notes": existing.notes}
+        return {"id": existing.id, "symbol": existing.symbol, "added_at": iso_utc(existing.added_at), "notes": existing.notes}
 
 
 def remove_from_watchlist(user_id: int, symbol: str, db: Session) -> bool:
@@ -95,6 +96,7 @@ def get_watchlist_alerts(user_id: int, db: Session) -> list[dict]:
         .filter(
             IntradaySignal.symbol.in_(symbols),
             IntradaySignal.signal != "HOLD",
+            IntradaySignal.is_hidden.isnot(True),
             IntradaySignal.generated_at >= today_start,
         )
         .order_by(IntradaySignal.confidence.desc())
@@ -112,7 +114,7 @@ def get_watchlist_alerts(user_id: int, db: Session) -> list[dict]:
             "strategy":     r.strategy,
             "kill_zone":    r.kill_zone,
             "htf_bias":     r.htf_bias,
-            "generated_at": r.generated_at.isoformat() + "Z",
+            "generated_at": iso_utc(r.generated_at),
             "outcome":      r.outcome,
         }
         for r in rows

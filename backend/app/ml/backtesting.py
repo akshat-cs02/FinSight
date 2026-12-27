@@ -54,7 +54,8 @@ def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
 
 
 def _baseline_last_price(y_true: np.ndarray) -> np.ndarray:
-    return np.full_like(y_true, y_true[0])
+    """Persistence: predict each day's close as the previous day's close."""
+    return np.concatenate([y_true[:1], y_true[:-1]])
 
 
 def _baseline_sma(y_true: np.ndarray, window: int = 20) -> np.ndarray:
@@ -67,15 +68,11 @@ def _baseline_sma(y_true: np.ndarray, window: int = 20) -> np.ndarray:
 
 def _walk_forward_indices(n: int, n_windows: int = 5) -> list[tuple[int, int, int, int]]:
     step = n // n_windows
-    indices = []
-    for w in range(n_windows):
-        train_end = step * (w + 1)
-        if w == n_windows - 1:
-            train_end = n - max(step // 2, 1)
-        test_start = train_end
-        test_end = n if w == n_windows - 1 else min(train_end + step, n)
-        indices.append((0, train_end, test_start, test_end))
-    return indices
+    starts = [step * (w + 1) for w in range(n_windows)]
+    starts[-1] = n - max(step // 2, 1)
+    # Each window ends where the next begins, so no day is scored twice.
+    ends = starts[1:] + [n]
+    return [(0, s, s, e) for s, e in zip(starts, ends)]
 
 
 def _generate_trade_signals(
@@ -87,7 +84,7 @@ def _generate_trade_signals(
     for i in range(n):
         if i < len(y_pred) - 1 and next_pred[i] > prices[i] * 1.005:
             signals[i] = "BUY"
-        elif y_pred[i] < prices[i] * 0.995:
+        elif i < n - 1 and next_pred[i] < prices[i] * 0.995:
             signals[i] = "SELL"
 
     equity = np.full(n, 10000.0)
@@ -98,7 +95,7 @@ def _generate_trade_signals(
 
         if position is not None:
             if sig == "SELL" or price <= position["sl"] or price >= position["tp"]:
-                pnl = (price - position["entry"]) / position["entry"] * position["risk"]
+                pnl = (price - position["entry"]) / position["entry"] * position["notional"]
                 equity[i] = equity[i - 1] + pnl
                 position = None
             else:
@@ -110,7 +107,8 @@ def _generate_trade_signals(
             risk = equity[i] * 0.02
             sl = price * 0.98
             tp = price * 1.035
-            position = {"entry": price, "sl": sl, "tp": tp, "risk": risk}
+            # Size the position so that hitting the stop loses `risk`.
+            position = {"entry": price, "sl": sl, "tp": tp, "notional": risk / 0.02}
 
     signal_accuracy = 0.0
     correct = 0
@@ -161,9 +159,14 @@ def run_ml_backtest(
         features = df[FEATURE_COLS].values
 
         if xgb_bundle is not None:
-            xgb_model, xgb_scaler, _, xgb_meta = xgb_bundle
+            xgb_model, xgb_scaler, xgb_cols, xgb_meta = xgb_bundle
+            xgb_features = df[xgb_cols or FEATURE_COLS].values
             for i, idx in enumerate(range(test_start, test_end)):
-                row = features[idx:idx + 1]
+                # The model maps day t to the close of t+1, so predicting day idx
+                # may only use day idx-1. Using row idx leaked that day's own close.
+                if idx < 1:
+                    continue
+                row = xgb_features[idx - 1:idx]
                 if xgb_scaler is not None:
                     try:
                         row_scaled = xgb_scaler.transform(row)
@@ -235,7 +238,7 @@ def run_ml_backtest(
     if len(bar_rets) > 1 and bar_rets.std() > 1e-10:
         sharpe = float(bar_rets.mean() / bar_rets.std() * math.sqrt(252))
 
-    years = max(len(df) / 252, 1e-6)
+    years = max(len(y_true_all) / 252, 1e-6)
     ann_ret = ((equity_curve[-1] / 10000) ** (1 / years) - 1) * 100
     calmar = ann_ret / abs(max_dd) if max_dd != 0 else 0.0
 
@@ -243,9 +246,10 @@ def run_ml_backtest(
     model_metrics["strategy_return"] = round(strategy_return, 2)
     model_metrics["benchmark_return"] = round(benchmark_return, 2)
     model_metrics["max_drawdown"] = round(max_dd, 2)
-    model_metrics["win_rate"] = round(
-        float(np.mean(equity_curve[1:] > equity_curve[:-1])), 4
-    )
+    # Equity only moves on bars where a trade closes.
+    closed_pnl = np.diff(equity_curve)
+    wins, losses = int((closed_pnl > 0).sum()), int((closed_pnl < 0).sum())
+    model_metrics["win_rate"] = round(wins / max(wins + losses, 1), 4)
 
     dates = df.index[-len(y_true_all):]
     eq_curve_out = []
@@ -273,9 +277,6 @@ def run_ml_backtest(
             "confidence": round(float(abs(y_pred_all[i] - prices_all[i]) / prices_all[i] * 100), 2),
         })
 
-    winning = equity_curve[1:][equity_curve[1:] > equity_curve[:-1]]
-    losing = equity_curve[1:][equity_curve[1:] <= equity_curve[:-1]]
-
     return {
         "symbol": symbol,
         "period": period,
@@ -288,9 +289,9 @@ def run_ml_backtest(
         "predictions_vs_actuals": pv_out,
         "signals": sig_list,
         "summary": {
-            "total_trades": len(equity_curve),
-            "winning_trades": int(len(winning)),
-            "losing_trades": int(len(losing)),
+            "total_trades": wins + losses,
+            "winning_trades": wins,
+            "losing_trades": losses,
             "total_return_pct": round(strategy_return, 2),
             "benchmark_return_pct": round(benchmark_return, 2),
             "max_drawdown_pct": round(max_dd, 2),

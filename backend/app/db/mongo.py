@@ -52,7 +52,7 @@ def _get_pymongo():
 def _build_uri() -> Optional[str]:
     """Compose the MongoDB URI from settings, supporting either a full URI
     or the user/password/host parts liberally used in Atlas connect strings."""
-    s = getattr(os.environ, "MONGODB_URI", "") or ""
+    s = os.environ.get("MONGODB_URI", "")
     if s:
         return s
     # Fallback for local dev: spin up a docker / native mongo on 27017.

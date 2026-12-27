@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Brain, RefreshCw, AlertTriangle, TrendingUp, TrendingDown, Minus, Activity, Gauge } from 'lucide-react'
 import {
   predictionService, Prediction,
@@ -169,29 +169,34 @@ export default function PredictionCard({ symbol, autoLoad = true, currency }: Pr
 
   const cur = currency || guessCurrency(symbol)
 
+  const latest = useRef(symbol)
+  latest.current = symbol   // ignore a slow answer for a symbol we already left
+
   const fetch = async (force = false) => {
+    setErr(null)
     // Check cache first — avoids duplicate API calls across components
     if (!force) {
       const cached = predCache.get(symbol)
       if (cached) {
         setPred(cached)
+        setLoading(false)
         return
       }
     }
     setLoading(true)
-    setErr(null)
     try {
       const r = await predictionService.getPrediction(symbol)
       predCache.set(symbol, r)
-      setPred(r)
+      if (latest.current === symbol) setPred(r)
     } catch (e: any) {
-      setErr(e.response?.data?.detail || e.message)
+      if (latest.current === symbol) setErr(e.response?.data?.detail || e.message)
     } finally {
-      setLoading(false)
+      if (latest.current === symbol) setLoading(false)
     }
   }
 
   useEffect(() => {
+    setPred(null)
     if (autoLoad) fetch()
   }, [symbol])
 
@@ -343,20 +348,20 @@ export default function PredictionCard({ symbol, autoLoad = true, currency }: Pr
         <div className="bg-gray-900/40 rounded-lg px-3 py-2 text-xs text-gray-400 flex flex-wrap gap-4">
           {Object.entries(pred.model_predictions_raw).map(([model, rawPrice]) => {
             const clipped = pred.model_predictions?.[model]
-            const wasClipped = clipped !== undefined && Math.abs(rawPrice - clipped) > 0.01
+            const wasClipped = clipped !== undefined && Math.abs(rawPrice - clipped) > Math.abs(rawPrice) * 1e-4
             const cur = guessCurrency(symbol)
             return (
               <span key={model}>
                 <span className="uppercase font-semibold text-gray-300">{model}:</span>{' '}
                 {wasClipped ? (
                   <>
-                    <span className="line-through text-red-400/70">{formatPrice(rawPrice, cur, 2)}</span>
+                    <span className="line-through text-red-400/70">{formatPrice(rawPrice, cur)}</span>
                     {' → '}
-                    <span className="text-yellow-300">{formatPrice(clipped!, cur, 2)}</span>
+                    <span className="text-yellow-300">{formatPrice(clipped!, cur)}</span>
                     <span className="text-yellow-500 ml-1">(clipped)</span>
                   </>
                 ) : (
-                  <span className="text-white">{formatPrice(rawPrice, cur, 2)}</span>
+                  <span className="text-white">{formatPrice(rawPrice, cur)}</span>
                 )}
               </span>
             )

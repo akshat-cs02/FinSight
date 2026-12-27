@@ -20,12 +20,13 @@ from typing import Optional
 import numpy as np
 
 from app.config import settings
-from app.ml.lstm_model import load_lstm, predict_next_lstm, predict_next_lstm_multi_horizon
+from app.ml.lstm_model import TENSORFLOW_AVAILABLE, load_lstm, predict_next_lstm, predict_next_lstm_multi_horizon
 from app.ml.xgboost_model import load_xgb, predict_next_xgb, load_xgb_multi_horizon, predict_next_xgb_multi_horizon
 from app.ml.ensemble import ensemble_weighted_average
 from app.ml.inference import get_model_version, _estimate_uncertainty
 from app.services import market_data_service as mds
-from app.training.dataset_builder import FEATURE_COLS, EXTENDED_FEATURE_COLS, build_dataset
+from app.training.dataset_builder import FEATURE_COLS, build_dataset
+from app.utils.formatting import round_price
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +51,13 @@ def has_trained_models(symbol: str) -> dict:
     xgb_pkl = os.path.join(MODEL_DIR, f"xgb_{symbol}.pkl")
     lstm_multi_h5 = os.path.join(MODEL_DIR, f"lstm_{symbol}_multi_horizon.keras")
     xgb_multi_pkl = os.path.join(MODEL_DIR, f"xgb_{symbol}_multi.pkl")
+    # A .keras file alone is unusable: without TensorFlow and the fitted scalers
+    # load_lstm() returns None. Reporting it as "trained" blocked XGBoost
+    # auto-training, so symbols such as AAPL and TSLA failed on a fresh clone.
+    lstm_scalers = os.path.join(MODEL_DIR, f"lstm_{symbol}_scalers.pkl")
+    lstm_ready = TENSORFLOW_AVAILABLE and os.path.exists(lstm_h5) and os.path.exists(lstm_scalers)
     return {
-        "lstm": os.path.exists(lstm_h5),
+        "lstm": lstm_ready,
         "xgb": os.path.exists(xgb_pkl),
         "lstm_multi": os.path.exists(lstm_multi_h5),
         "xgb_multi": os.path.exists(xgb_multi_pkl),
@@ -110,7 +116,7 @@ def _unified_signal(current: float, predicted: float,
         else:
             s = 0
         score += s
-        breakdown["macd_hist"] = {"value": round(macd_hist, 3), "weight": s}
+        breakdown["macd_hist"] = {"value": round(macd_hist, 6), "weight": s}
 
     # 4. Bollinger position: weight 1.0
     if bb_upper is not None and bb_lower is not None:
@@ -121,7 +127,7 @@ def _unified_signal(current: float, predicted: float,
         else:
             s = 0
         score += s
-        breakdown["bollinger"] = {"upper": round(bb_upper, 2), "lower": round(bb_lower, 2), "weight": s}
+        breakdown["bollinger"] = {"upper": round_price(bb_upper), "lower": round_price(bb_lower), "weight": s}
 
     # Decision thresholds
     if score >= 2.0:
@@ -186,11 +192,11 @@ def _compute_levels(current: float, signal: str, atr: Optional[float]) -> dict:
 
     rr = round(tp_dist / sl_dist, 2) if sl_dist > 0 else None
     return {
-        "entry_price": round(ep, 2),
-        "stop_loss": round(sl, 2),
-        "take_profit": round(tp, 2),
+        "entry_price": round_price(ep),
+        "stop_loss": round_price(sl),
+        "take_profit": round_price(tp),
         "risk_reward_ratio": rr,
-        "atr": round(atr, 2) if atr else None,
+        "atr": round_price(atr) if atr else None,
     }
 
 
@@ -300,11 +306,10 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
             raise RuntimeError(f"No trained models available for {symbol} and auto-train failed")
 
     # Build current feature snapshot (need recent data + indicators)
-    df = build_dataset(symbol, period="1y")
+    df = build_dataset(symbol, period="1y", extended=False)
     if len(df) < SEQ_LEN:
         raise ValueError(f"Need at least {SEQ_LEN} rows, got {len(df)}")
 
-    latest_features = df[FEATURE_COLS].iloc[-1].to_numpy(dtype=np.float32).reshape(1, -1)
     rsi_latest = float(df["rsi_14"].iloc[-1]) if "rsi_14" in df.columns else None
     macd_hist_latest = float(df["macd_hist"].iloc[-1]) if "macd_hist" in df.columns else None
     bb_upper_latest = float(df["bb_upper"].iloc[-1]) if "bb_upper" in df.columns else None
@@ -320,24 +325,12 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
     if models_present["xgb"]:
         bundle = load_xgb(MODEL_DIR, symbol)
         if bundle is not None:
-            xgb_model, xgb_scaler, _, xgb_meta = bundle
-            # The pre-trained scaler may have been saved with an earlier,
-            # smaller FEATURE_COLS list (15 vs the current 20). Align the live
-            # feature matrix to whatever the scaler was fit on so old artefacts
-            # still load after FEATURE_COLS grew.
-            try:
-                expected = getattr(xgb_scaler, "n_features_in_", latest_features.shape[1])
-                if expected != latest_features.shape[1]:
-                    logger.warning(
-                        "XGB feature-count mismatch for %s: scaler=%d, live=%d — slicing to match",
-                        symbol, expected, latest_features.shape[1],
-                    )
-                    latest_features = latest_features[:, :expected]
-                    feats_for_bundles = FEATURE_COLS[:expected]
-                else:
-                    feats_for_bundles = FEATURE_COLS
-            except Exception:
-                feats_for_bundles = FEATURE_COLS
+            xgb_model, xgb_scaler, xgb_cols, xgb_meta = bundle
+            # Training keeps the best "all / top-20 / top-15" feature subset, RANKED
+            # BY IMPORTANCE. The row must use exactly those columns in that order;
+            # slicing the first N of FEATURE_COLS fed e.g. volume in place of close.
+            feats_for_bundles = xgb_cols or FEATURE_COLS
+            latest_features = df[feats_for_bundles].iloc[-1].to_numpy(dtype=np.float32).reshape(1, -1)
             row_scaled = xgb_scaler.transform(latest_features)
             xgb_pred = predict_next_xgb(xgb_model, row_scaled)
             predictions.append(("xgb", xgb_pred))
@@ -420,7 +413,7 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
         forecast_series = [
             {"day": i + 1,
              "date": (today + timedelta(days=i + 1)).isoformat(),
-             "price": round(float(p), 2)}
+             "price": round_price(float(p))}
             for i, p in enumerate(forecast_n_day)
         ]
     else:
@@ -428,7 +421,7 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
         forecast_series = [
             {"day": i + 1,
              "date": (today + timedelta(days=i + 1)).isoformat(),
-             "price": round(float(ensemble), 2)}
+             "price": round_price(float(ensemble))}
             for i in range(forecast_days)
         ]
 
@@ -469,7 +462,7 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
         xgb_multi_scaler = None
         xgb_multi_bundle = load_xgb_multi_horizon(MODEL_DIR, symbol)
         if xgb_multi_bundle is not None:
-            xgb_multi_models, xgb_multi_scaler, _, _ = xgb_multi_bundle
+            xgb_multi_models, xgb_multi_scaler, xgb_multi_cols, _ = xgb_multi_bundle
             xgb_multi_loaded = True
 
         # Get multi-horizon predictions if any model supports it
@@ -481,19 +474,12 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
                     window = window[:, :expected_m]
             except Exception:
                 pass
-            try:
-                expected_x = getattr(xgb_multi_scaler, "n_features_in_", None) if xgb_multi_loaded else None
-                if expected_x == latest_features.shape[1]:
-                    pass
-                elif expected_x is not None and expected_x != latest_features.shape[1]:
-                    logger.warning(
-                        "Multi-horizon XGB scaler mismatch for %s: scaler=%d, live=%d",
-                        symbol, expected_x, latest_features.shape[1],
-                    )
-            except Exception:
-                pass
             window_scaled = lstm_multi_scalers["features"].transform(window).reshape(1, SEQ_LEN, -1) if lstm_multi_loaded else None
-            row_scaled = xgb_multi_scaler.transform(latest_features) if xgb_multi_loaded else None
+            row_scaled = (
+                xgb_multi_scaler.transform(
+                    df[xgb_multi_cols or FEATURE_COLS].iloc[-1].to_numpy(dtype=np.float32).reshape(1, -1))
+                if xgb_multi_loaded else None
+            )
 
             for h_key, h_days in HORIZON_MAP.items():
                 h_preds = []
@@ -533,7 +519,7 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
                     h_rr = round(abs(h_tp - h_entry) / abs(h_entry - h_sl), 2) if h_sl and h_tp and abs(h_entry - h_sl) > 0 else None
 
                     horizons[h_key] = {
-                        "predicted_price": round(float(h_price), 2),
+                        "predicted_price": round_price(float(h_price)),
                         "change_percent": round(float(h_change), 2),
                         "direction": h_direction,
                         "confidence": round(float(h_confidence), 1),
@@ -560,8 +546,8 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
 
     return {
         "symbol": symbol,
-        "current_price": round(current_price, 2),
-        "predicted_price": round(ensemble, 2),
+        "current_price": round_price(current_price),
+        "predicted_price": round_price(ensemble),
         "change_percent": round(float(change_pct), 2),
         "confidence": confidence,
         "consensus_score": consensus_score,
@@ -569,7 +555,7 @@ def predict_stock(symbol: str, auto_train: bool = True, forecast_days: int = 7) 
         "signal": signal,
         "stale_models": stale_models,
         "rsi": round(rsi_latest, 2) if rsi_latest is not None else None,
-        "atr": round(atr_latest, 2) if atr_latest is not None else None,
+        "atr": round_price(atr_latest) if atr_latest is not None else None,
         "entry_price": levels["entry_price"],
         "stop_loss": levels["stop_loss"],
         "take_profit": levels["take_profit"],

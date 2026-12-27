@@ -26,6 +26,11 @@ def _styles():
     }
 
 
+def _n(v, fmt: str = ",.2f") -> str:
+    """Format a number; quotes can legitimately miss fields (None -> "-")."""
+    return format(v, fmt) if isinstance(v, (int, float)) else "-"
+
+
 def _section_table(rows):
     t = Table(rows, hAlign="LEFT", colWidths=[5 * cm, 8 * cm])
     t.setStyle(TableStyle([
@@ -54,11 +59,11 @@ def portfolio_pdf(db: Session, user_id: int = None) -> bytes:
     story.append(Paragraph("Summary", s["h2"]))
     story.append(_section_table([
         ["Metric", "Value"],
-        ["Total Invested", f"${summary['total_invested']:.2f}"],
-        ["Current Value", f"${summary['total_value']:.2f}"],
-        ["Total Gain/Loss", f"${summary['total_gain_loss']:.2f}"],
+        ["Total Invested", f"{_n(summary['total_invested'])} USD"],
+        ["Current Value", f"{_n(summary['total_value'])} USD"],
+        ["Total Gain/Loss", f"{_n(summary['total_gain_loss'])} USD"],
         ["Total Return %", f"{summary['total_gain_loss_percent']:.2f}%"],
-        ["Today's P/L", f"${summary['today_profit_loss']:.2f}"],
+        ["Today's P/L", f"{_n(summary['today_profit_loss'])} USD"],
         ["Holdings", str(summary["holdings_count"])],
     ]))
 
@@ -68,9 +73,9 @@ def portfolio_pdf(db: Session, user_id: int = None) -> bytes:
         rows = [["Symbol", "Qty", "Buy Price", "Current", "Value", "P/L", "P/L %"]]
         for h in summary["holdings"]:
             rows.append([
-                h["symbol"], f"{h['quantity']:.2f}", f"${h['purchase_price']:.2f}",
-                f"${h['current_price']:.2f}", f"${h['current_value']:.2f}",
-                f"${h['gain_loss']:.2f}", f"{h['gain_loss_percent']:.2f}%",
+                h["symbol"], f"{h['quantity']:.2f}", f"{_n(h['purchase_price'])} {h['currency']}",
+                f"{_n(h['current_price'])} {h['currency']}", f"{_n(h['current_value'])} {h['currency']}",
+                f"{_n(h['gain_loss'])} {h['currency']}", f"{h['gain_loss_percent']:.2f}%",
             ])
         t = Table(rows, hAlign="LEFT")
         t.setStyle(TableStyle([
@@ -88,7 +93,7 @@ def portfolio_pdf(db: Session, user_id: int = None) -> bytes:
         story.append(Paragraph("Asset Allocation", s["h2"]))
         rows = [["Symbol", "Value", "% of Portfolio"]]
         for a in summary["allocation"]:
-            rows.append([a["symbol"], f"${a['value']:.2f}", f"{a['percentage']:.2f}%"])
+            rows.append([a["symbol"], f"{_n(a['value'])} USD", f"{a['percentage']:.2f}%"])
         story.append(_section_table(rows))
 
     doc.build(story)
@@ -99,14 +104,14 @@ def portfolio_csv(db: Session, user_id: int = None) -> str:
     summary = ps.get_summary(db, user_id)
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["Symbol", "Quantity", "Purchase Price", "Current Price", "Invested", "Current Value", "Gain/Loss", "Gain/Loss %"])
+    w.writerow(["Symbol", "Currency", "Quantity", "Purchase Price", "Current Price", "Invested", "Current Value", "Gain/Loss", "Gain/Loss %"])
     for h in summary["holdings"]:
         w.writerow([
-            h["symbol"], h["quantity"], h["purchase_price"], h["current_price"],
+            h["symbol"], h["currency"], h["quantity"], h["purchase_price"], h["current_price"],
             h["invested"], h["current_value"], h["gain_loss"], h["gain_loss_percent"],
         ])
     w.writerow([])
-    w.writerow(["TOTAL", "", "", "", summary["total_invested"], summary["total_value"], summary["total_gain_loss"], summary["total_gain_loss_percent"]])
+    w.writerow(["TOTAL", "USD", "", "", "", summary["total_invested"], summary["total_value"], summary["total_gain_loss"], summary["total_gain_loss_percent"]])
     return out.getvalue()
 
 
@@ -132,13 +137,13 @@ def stock_pdf(symbol: str) -> bytes:
         ["Field", "Value"],
         ["Symbol", quote["symbol"]],
         ["Name", quote.get("name", "")],
-        ["Price", f"${quote['price']:.2f} {quote.get('currency','USD')}"],
-        ["Change", f"${quote['change']:.2f} ({quote['change_percent']:.2f}%)"],
-        ["Open / High / Low", f"${quote['open']:.2f} / ${quote['high']:.2f} / ${quote['low']:.2f}"],
-        ["Volume", f"{quote['volume']:,}"],
-        ["52w High / Low", f"{quote.get('fifty_two_week_high','-')} / {quote.get('fifty_two_week_low','-')}"],
-        ["Market Cap", f"{quote.get('market_cap','-')}"],
-        ["P/E", f"{quote.get('pe_ratio','-')}"],
+        ["Price", f"{_n(quote['price'])} {quote.get('currency') or 'USD'}"],
+        ["Change", f"{_n(quote['change'])} ({_n(quote['change_percent'])}%)"],
+        ["Open / High / Low", " / ".join(_n(quote.get(k)) for k in ("open", "high", "low"))],
+        ["Volume", _n(quote.get("volume"), ",")],
+        ["52w High / Low", f"{_n(quote.get('fifty_two_week_high'))} / {_n(quote.get('fifty_two_week_low'))}"],
+        ["Market Cap", _n(quote.get("market_cap"), ",.0f")],
+        ["P/E", _n(quote.get("pe_ratio"))],
     ]))
 
     if indicators:
@@ -148,11 +153,11 @@ def stock_pdf(symbol: str) -> bytes:
         story.append(_section_table([
             ["Indicator", "Value"],
             ["Signal", indicators["signal"]],
-            ["RSI (14)", f"{lat.get('rsi_14', '-')}"],
-            ["SMA 20 / 50 / 200", f"{lat.get('sma_20')} / {lat.get('sma_50')} / {lat.get('sma_200')}"],
-            ["EMA 12 / 26", f"{lat.get('ema_12')} / {lat.get('ema_26')}"],
-            ["MACD / Signal", f"{lat.get('macd')} / {lat.get('macd_signal')}"],
-            ["Bollinger U / M / L", f"{lat.get('bollinger_upper')} / {lat.get('bollinger_middle')} / {lat.get('bollinger_lower')}"],
+            ["RSI (14)", f"{_n(lat.get('rsi_14'))}"],
+            ["SMA 20 / 50 / 200", f"{_n(lat.get('sma_20'))} / {_n(lat.get('sma_50'))} / {_n(lat.get('sma_200'))}"],
+            ["EMA 12 / 26", f"{_n(lat.get('ema_12'))} / {_n(lat.get('ema_26'))}"],
+            ["MACD / Signal", f"{_n(lat.get('macd'))} / {_n(lat.get('macd_signal'))}"],
+            ["Bollinger U / M / L", f"{_n(lat.get('bollinger_upper'))} / {_n(lat.get('bollinger_middle'))} / {_n(lat.get('bollinger_lower'))}"],
         ]))
 
     doc.build(story)

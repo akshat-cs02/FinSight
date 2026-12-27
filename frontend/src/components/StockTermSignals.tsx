@@ -197,11 +197,14 @@ export default function StockTermSignals({ symbol, masterSignal }: Props) {
 
   useEffect(() => {
     if (!symbol) return
+    let cancelled = false
+    setData(null)
     setLoading(true)
     signalService.getStockTerms(symbol)
-      .then(setData)
+      .then((d) => { if (!cancelled) setData(d) })
       .catch(() => {})
-      .finally(() => setLoading(false))
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [symbol])
 
   return (

@@ -47,6 +47,17 @@ npm install
 npm run dev               # opens on localhost:3000
 ```
 
+`localhost` talks to your local backend only. Without a `RESEND_API_KEY`, sign-up codes are
+saved as HTML files in `backend/data/outbox/`.
+
+Tests (no network needed): `cd backend && python -m pytest`
+
+To make yourself admin, sign up, then run this in `backend/`:
+
+```bash
+python -c "from app.database import *; db=SessionLocal(); db.query(User).filter(User.email=='you@example.com').update({'is_admin': True}); db.commit()"
+```
+
 ---
 
 ## Project layout

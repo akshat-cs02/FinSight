@@ -35,6 +35,7 @@ MAX_INTERVAL = 60
 
 MAX_CONNECTIONS_PER_USER = 50    # tighten to 1 for strict single-session policy
 MAX_TOTAL_CONNECTIONS = 500
+MAX_SYMBOLS = 50                 # per connection
 
 # WebSocket close codes.
 _CLOSE_POLICY = 1008        # policy violation (auth required / invalid token)
@@ -146,7 +147,7 @@ async def market_socket(
         await ws.close(code=_CLOSE_TRY_LATER, reason=cap_err)
         return
 
-    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] or DEFAULT_SYMBOLS
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()][:MAX_SYMBOLS] or DEFAULT_SYMBOLS
 
     await manager.connect(ws, key)
     try:
@@ -162,9 +163,10 @@ async def market_socket(
                 "type": "quote_update", "timestamp": _now_iso(), "quotes": quotes,
             })
     except WebSocketDisconnect:
-        manager.disconnect(ws, key)
+        pass
     except Exception as e:
-        logger.exception(f"WS error: {e}")
+        logger.warning("WS error: %s", e)
+    finally:  # also on cancellation, or the connection slot leaks
         manager.disconnect(ws, key)
 
 

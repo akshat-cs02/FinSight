@@ -63,4 +63,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # Single worker is the safe default — multiple uvicorn workers on a shared
 # async event loop for our WebSocket + signal loop can cause duplication.
 # For Render free tier (1 dyno × 750 MB) this is the sweet spot.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+#
+# --proxy-headers: behind nginx/Render the peer address is the proxy. Without the
+# real client IP every visitor shares ONE rate-limit bucket (5 logins/min in total).
+# Only private networks are trusted, so clients cannot spoof X-Forwarded-For.
+ENV FORWARDED_ALLOW_IPS=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers"]

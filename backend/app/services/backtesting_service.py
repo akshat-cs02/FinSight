@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -28,6 +29,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +102,8 @@ def _signals_bos_fvg(df: pd.DataFrame) -> pd.Series:
     fvg_bear = df["high"] < df["low"].shift(2)   # gap below: bearish momentum
 
     sig = pd.Series("HOLD", index=df.index)
-    sig[bos_long  & fvg_bull.shift(1)] = "BUY"
-    sig[bos_short & fvg_bear.shift(1)] = "SELL"
+    sig[bos_long  & fvg_bull.shift(1, fill_value=False)] = "BUY"
+    sig[bos_short & fvg_bear.shift(1, fill_value=False)] = "SELL"
     return sig
 
 
@@ -120,30 +123,31 @@ def _signals_choch_fvg(df: pd.DataFrame) -> pd.Series:
     fvg_bear = df["high"] < df["low"].shift(2)
 
     sig = pd.Series("HOLD", index=df.index)
-    sig[choch_long  & fvg_bull.shift(1)] = "BUY"
-    sig[choch_short & fvg_bear.shift(1)] = "SELL"
+    sig[choch_long  & fvg_bull.shift(1, fill_value=False)] = "BUY"
+    sig[choch_short & fvg_bear.shift(1, fill_value=False)] = "SELL"
     return sig
 
 
 def _signals_mss_orderblock(df: pd.DataFrame) -> pd.Series:
     """
-    MSS + Order Block: Price is above/below EMA-200 (trend filter), and the
-    last red-before-green (bullish OB) or green-before-red (bearish OB) candle
-    fires a signal. Highest confidence setup.
+    MSS + Order Block: with the EMA-200 trend, the last opposite-colour candle
+    (the order block) followed by an impulsive candle that CLOSES beyond it.
+
+    The signal fires on the confirming candle. It used to be placed on the order
+    block itself via shift(-1), i.e. using the NEXT candle's colour: backtests
+    traded on the future, and live (no next candle yet) it could never fire.
     """
     red   = df["close"] < df["open"]   # bearish candle
     green = df["close"] > df["open"]   # bullish candle
 
-    ob_bull = red & green.shift(-1)    # last red before impulsive green
-    ob_bear = green & red.shift(-1)    # last green before impulsive red
+    ob_bull = red.shift(1, fill_value=False) & green & (df["close"] > df["high"].shift(1))
+    ob_bear = green.shift(1, fill_value=False) & red & (df["close"] < df["low"].shift(1))
 
     ema200 = _ema(df["close"], 200)
-    above_ema = df["close"] > ema200
-    below_ema = df["close"] < ema200
 
     sig = pd.Series("HOLD", index=df.index)
-    sig[ob_bull & above_ema.shift(1)] = "BUY"
-    sig[ob_bear & below_ema.shift(1)] = "SELL"
+    sig[ob_bull & (df["close"] > ema200)] = "BUY"
+    sig[ob_bear & (df["close"] < ema200)] = "SELL"
     return sig
 
 
@@ -156,16 +160,17 @@ def _signals_liq_sweep_fvg(df: pd.DataFrame) -> pd.Series:
     recent_high = df["high"].rolling(5).max().shift(1)
     recent_low  = df["low"].rolling(5).min().shift(1)
 
-    # Sweep: wick above level but close below (bull → sell stops then reverse)
-    sweep_long  = (df["high"] > recent_high) & (df["close"] < recent_high)
-    sweep_short = (df["low"]  < recent_low)  & (df["close"] > recent_low)
+    # Stops below the lows are taken and price closes back above → reversal UP.
+    # Stops above the highs are taken and price closes back below → reversal DOWN.
+    sweep_long  = (df["low"]  < recent_low)  & (df["close"] > recent_low)
+    sweep_short = (df["high"] > recent_high) & (df["close"] < recent_high)
 
     fvg_bull = df["low"]  > df["high"].shift(2)
     fvg_bear = df["high"] < df["low"].shift(2)
 
     sig = pd.Series("HOLD", index=df.index)
-    sig[sweep_long  & fvg_bull.shift(1)] = "BUY"
-    sig[sweep_short & fvg_bear.shift(1)] = "SELL"
+    sig[sweep_long  & fvg_bull.shift(1, fill_value=False)] = "BUY"
+    sig[sweep_short & fvg_bear.shift(1, fill_value=False)] = "SELL"
     return sig
 
 
@@ -174,8 +179,9 @@ def _signals_sr_bounce(df: pd.DataFrame) -> pd.Series:
     S/R Bounce: Detects swing highs/lows as support/resistance levels.
     Enters when price is within 0.3% of a S/R level and the candle confirms.
     """
-    sh = _swing_highs(df["high"], lookback=3)
-    sl = _swing_lows(df["low"],   lookback=3)
+    lookback = 3
+    sh = _swing_highs(df["high"], lookback=lookback)
+    sl = _swing_lows(df["low"],   lookback=lookback)
 
     sig = pd.Series("HOLD", index=df.index)
     close = df["close"].values
@@ -201,11 +207,14 @@ def _signals_sr_bounce(df: pd.DataFrame) -> pd.Series:
                 sig.iloc[i] = "BUY"
                 break
 
-        # Update levels
-        if sh_arr[i]:
-            resistance_prices.append(high_arr[i])
-        if sl_arr[i]:
-            support_prices.append(low_arr[i])
+        # A swing at bar j is only confirmed once `lookback` later bars have
+        # closed, so it becomes a usable level at j + lookback, not at j.
+        j = i - lookback
+        if j >= 0:
+            if sh_arr[j]:
+                resistance_prices.append(high_arr[j])
+            if sl_arr[j]:
+                support_prices.append(low_arr[j])
 
     return sig
 
@@ -274,8 +283,8 @@ def _signals_ma_fvg(df: pd.DataFrame) -> pd.Series:
     fvg_bear = df["high"] < df["low"].shift(2)
 
     sig = pd.Series("HOLD", index=df.index)
-    sig[cross_long  & fvg_bull.shift(1)] = "BUY"
-    sig[cross_short & fvg_bear.shift(1)] = "SELL"
+    sig[cross_long  & fvg_bull.shift(1, fill_value=False)] = "BUY"
+    sig[cross_short & fvg_bear.shift(1, fill_value=False)] = "SELL"
     return sig
 
 
@@ -428,6 +437,7 @@ def _simulate_trades(
     n = len(df)
     for i in range(n):
         price   = float(rows[i][cols["close"]])
+        bar_open, bar_high, bar_low = (float(rows[i][cols[c]]) for c in ("open", "high", "low"))
         atr_raw = rows[i][cols["atr"]]
         atr_val = float(atr_raw) if pd.notna(atr_raw) and atr_raw > 0 else price * 0.02
         sig      = rows[i][cols["signal"]]
@@ -440,14 +450,11 @@ def _simulate_trades(
 
         # ── Check exit ────────────────────────────────────────────────────
         if position is not None:
-            hit_sl = (
-                (position["side"] == "LONG"  and price <= position["sl"]) or
-                (position["side"] == "SHORT" and price >= position["sl"])
-            )
-            hit_tp = (
-                (position["side"] == "LONG"  and price >= position["tp"]) or
-                (position["side"] == "SHORT" and price <= position["tp"])
-            )
+            # Stops and targets trigger intrabar, so test the high/low, not the
+            # close. If one bar spans both, assume the stop went first.
+            is_long = position["side"] == "LONG"
+            hit_sl = bar_low <= position["sl"] if is_long else bar_high >= position["sl"]
+            hit_tp = bar_high >= position["tp"] if is_long else bar_low <= position["tp"]
             opposing = (
                 (position["side"] == "LONG"  and sig == "SELL") or
                 (position["side"] == "SHORT" and sig == "BUY")
@@ -456,7 +463,9 @@ def _simulate_trades(
 
             if hit_sl or hit_tp or opposing or eod_exit:
                 reason     = "SL" if hit_sl else ("TP" if hit_tp else ("Signal" if opposing else "EOD"))
-                exit_price = position["sl"] if hit_sl else (position["tp"] if hit_tp else price)
+                # A gap through the stop fills at the open, not at the stop price.
+                sl_fill = min(position["sl"], bar_open) if is_long else max(position["sl"], bar_open)
+                exit_price = sl_fill if hit_sl else (position["tp"] if hit_tp else price)
                 trade, capital = _close_position(position, exit_price, date_str, reason, capital)
                 trades.append(trade)
                 position = None
@@ -485,7 +494,7 @@ def _simulate_trades(
         lp = float(df["close"].iloc[-1])
         trade, capital = _close_position(position, lp, dates[-1], "EOD", capital)
         trades.append(trade)
-        equity.append(round(capital, 2))
+        equity[-1] = round(capital, 2)   # same bar: keep one equity point per bar
 
     return equity, trades
 
@@ -1056,7 +1065,7 @@ def get_live_signal(symbol: str, strategy: str = "MSS_OrderBlock") -> dict:
         "sl_source":    levels["sl_source"],
         "tp_source":    levels["tp_source"],
         "atr":          round(atr_val, 4),
-        "generated_at": datetime.now(timezone.utc).isoformat() + "Z",
+        "generated_at": iso_utc(),
     }
 
 
@@ -1066,6 +1075,7 @@ def get_live_signal(symbol: str, strategy: str = "MSS_OrderBlock") -> dict:
 
 _universe_cache: dict | None = None
 _universe_cache_ts: float = 0.0
+_universe_lock = threading.Lock()
 UNIVERSE_CACHE_TTL = 86400.0   # 24 hours
 
 
@@ -1086,6 +1096,17 @@ def run_universe_leaderboard(
     ----------
     force : bypass cache and recompute (used after new symbol is added)
     """
+    # One run at a time: the page polls every 30 s while a run takes minutes, and
+    # each poll used to start another full run on top.
+    with _universe_lock:
+        return _run_universe_leaderboard(period, filter_news, force)
+
+
+def universe_running() -> bool:
+    return _universe_lock.locked()
+
+
+def _run_universe_leaderboard(period: str, filter_news: bool, force: bool) -> dict:
     global _universe_cache, _universe_cache_ts
 
     if not force and _universe_cache and (time.time() - _universe_cache_ts) < UNIVERSE_CACHE_TTL:
@@ -1167,7 +1188,7 @@ def run_universe_leaderboard(
         "global_rankings":  global_rankings,
         "top_strategies":   top_strategies,        # best 3 by avg Sharpe
         "per_symbol_best":  per_symbol_best,
-        "computed_at":      datetime.now(timezone.utc).isoformat() + "Z",
+        "computed_at":      iso_utc(),
     }
 
     _universe_cache    = result

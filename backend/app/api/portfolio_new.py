@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import User, get_db
@@ -16,16 +16,16 @@ router = APIRouter()
 
 
 class HoldingCreate(BaseModel):
-    symbol: str
-    quantity: float
-    purchase_price: float
+    symbol: str = Field(min_length=1, max_length=20)
+    quantity: float = Field(gt=0, allow_inf_nan=False)
+    purchase_price: float = Field(gt=0, allow_inf_nan=False)
     purchase_date: Optional[datetime] = None
     notes: Optional[str] = None
 
 
 class HoldingUpdate(BaseModel):
-    quantity: Optional[float] = None
-    purchase_price: Optional[float] = None
+    quantity: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
+    purchase_price: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
     notes: Optional[str] = None
 
 

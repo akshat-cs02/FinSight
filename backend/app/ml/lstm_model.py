@@ -168,6 +168,8 @@ def load_lstm(model_dir: str, symbol: str) -> Optional[Tuple[Model, dict, dict]]
     h5_path = os.path.join(model_dir, f"lstm_{symbol}.keras")
     scaler_path = os.path.join(model_dir, f"lstm_{symbol}_scalers.pkl")
     meta_path = os.path.join(model_dir, f"lstm_{symbol}_meta.pkl")
+    if not TENSORFLOW_AVAILABLE:
+        return None
     if not (os.path.exists(h5_path) and os.path.exists(scaler_path)):
         return None
     model = load_model(h5_path, compile=False)

@@ -22,7 +22,7 @@ export default function SignalActivity() {
     return () => clearInterval(id)
   }, [])
 
-  const all = [...pending, ...resolved].slice(0, 30)
+  const all = [...pending, ...resolved]
 
   if (loading && all.length === 0) {
     return (
@@ -32,9 +32,10 @@ export default function SignalActivity() {
     )
   }
 
+  // The API also puts still-open signals that are not in the live list here.
   const tpCount = resolved.filter((s) => s.outcome === 'TP_HIT').length
   const slCount = resolved.filter((s) => s.outcome === 'SL_HIT').length
-  const activeCount = pending.length
+  const activeCount = all.filter((s) => s.outcome === 'PENDING').length
 
   return (
     <div className="bg-[var(--panel)] rounded-xl border border-[var(--border)] p-3 sm:p-5">
@@ -72,8 +73,8 @@ export default function SignalActivity() {
             No signal activity yet — signals generate every 6s in the background.
           </div>
         )}
-        {all.map((sig) => (
-          <SignalRow key={`${sig.id}-${sig.outcome}`} signal={sig} />
+        {all.slice(0, 30).map((sig) => (
+          <SignalRow key={`${sig.id ?? sig.symbol}-${sig.outcome}`} signal={sig} />
         ))}
       </div>
     </div>
@@ -107,7 +108,7 @@ function SignalRow({ signal }: { signal: IntradaySignal }) {
   } else if (signal.outcome === 'SL_HIT') {
     outcomeBadge = (
       <span className="flex items-center gap-1 text-[10px] text-rose-400">
-        <XCircle size={10} /> SL -1R
+        <XCircle size={10} /> {signal.pnl_r === 0 ? 'Breakeven 0R' : `SL ${(signal.pnl_r ?? -1).toFixed(1)}R`}
       </span>
     )
   } else {

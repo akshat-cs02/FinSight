@@ -62,7 +62,7 @@ def get_signal_activity(limit: int = Query(50, ge=1, le=200), db: Session = Depe
         db.query(IntradaySignal)
         .filter(IntradaySignal.generated_at >= cutoff)
         .filter(IntradaySignal.outcome.in_(["TP_HIT", "SL_HIT", "EXPIRED"]))
-        .filter(IntradaySignal.is_hidden == False)
+        .filter(IntradaySignal.is_hidden.isnot(True))
         .order_by(IntradaySignal.outcome_at.desc())
         .limit(limit)
         .all()
@@ -74,7 +74,7 @@ def get_signal_activity(limit: int = Query(50, ge=1, le=200), db: Session = Depe
     pending_from_db = (
         db.query(IntradaySignal)
         .filter(IntradaySignal.outcome == "PENDING")
-        .filter(IntradaySignal.is_hidden == False)
+        .filter(IntradaySignal.is_hidden.isnot(True))
         .filter(IntradaySignal.generated_at >= cutoff)
         .order_by(IntradaySignal.generated_at.desc())
         .limit(limit)

@@ -10,6 +10,10 @@
     />
     <meta name="color-scheme" content="dark light" />
     <script>
+      // On localhost use the local backend (dev proxy), not the production API.
+      window.TS_API = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? "" : "https://api.tickerscope.xyz";
+    </script>
+    <script>
       document.documentElement.className = "js";
       (function() {
         var t = localStorage.getItem("tickerscope-theme");
@@ -20,7 +24,7 @@
         if (p === "/login" || p === "/register") {
           document.documentElement.classList.add("auth-only");
           // Fire warm-up ping immediately so backend is awake by the time user fills the form
-          fetch("https://api.tickerscope.xyz/api/market/status").catch(function(){});
+          fetch(TS_API + "/api/market/status").catch(function(){});
         }
       })();
     </script>
@@ -4467,7 +4471,7 @@
       async function buildWins() {
         let items = null;
         try {
-          const r = await fetch("https://api.tickerscope.xyz/api/signals/activity?limit=30");
+          const r = await fetch(TS_API + "/api/signals/activity?limit=30");
           if (r.ok) {
             const data = await r.json();
             const hits = data.resolved.filter((s) => s.outcome === "TP_HIT");
@@ -4509,7 +4513,7 @@
       }
       async function fetchStats() {
         try {
-          const r = await fetch("https://api.tickerscope.xyz/api/signals/performance?days=90");
+          const r = await fetch(TS_API + "/api/signals/performance?days=90");
           if (!r.ok) return;
           const data = await r.json();
           const wrEl = document.querySelector('#stats [data-stat="win-rate"]');
@@ -5094,6 +5098,10 @@
           requestAnimationFrame(() => (p.style.strokeDashoffset = 0));
         }
       }
+      // A token left by a previously signed-in account would win over the new cookie.
+      function forgetOldToken() {
+        try { localStorage.removeItem("tickerscope_token"); } catch (_) {}
+      }
       // ── OTP Login Flow ──────────────────────────────────────────────────
       let otpStep = 0; // 0 = email, 1 = otp sent, 2 = verify
       let otpTimer = null;
@@ -5125,7 +5133,7 @@
           try {
             const ctrl = new AbortController();
             const t = setTimeout(() => ctrl.abort(), 45000);
-            const r = await fetch("https://api.tickerscope.xyz/api/auth/login", {
+            const r = await fetch(TS_API + "/api/auth/login", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ email, password: pw }),
@@ -5137,6 +5145,7 @@
             btnSignin.classList.remove("load");
             btnSignin.classList.add("ok");
             drawCk(btnSignin);
+            forgetOldToken();
             setTimeout(() => { window.location.href = "/dashboard"; }, 800);
           } catch (e) {
             btnSignin.classList.remove("load");
@@ -5151,7 +5160,7 @@
           try {
             const ctrl = new AbortController();
             const t = setTimeout(() => ctrl.abort(), 45000);
-            const r = await fetch("https://api.tickerscope.xyz/api/auth/otp/send", {
+            const r = await fetch(TS_API + "/api/auth/otp/send", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ email }),
@@ -5182,7 +5191,7 @@
         try {
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), 45000);
-          const r = await fetch("https://api.tickerscope.xyz/api/auth/otp/verify", {
+          const r = await fetch(TS_API + "/api/auth/otp/verify", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ email, otp }),
@@ -5194,6 +5203,7 @@
           btnSignin.classList.remove("load");
           btnSignin.classList.add("ok");
           drawCk(btnSignin);
+          forgetOldToken();
           setTimeout(() => { window.location.href = "/dashboard"; }, 800);
         } catch (e) {
           btnSignin.classList.remove("load");
@@ -5219,7 +5229,7 @@
         if (!email) return showErr("Enter your email first.");
         hideErr();
         try {
-          await fetch("https://api.tickerscope.xyz/api/auth/otp/send", {
+          await fetch(TS_API + "/api/auth/otp/send", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ email }),
@@ -5285,7 +5295,7 @@
           try {
             const ctrl = new AbortController();
             const t = setTimeout(() => ctrl.abort(), 45000);
-            const r = await fetch("https://api.tickerscope.xyz/api/auth/register", {
+            const r = await fetch(TS_API + "/api/auth/register", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ email, password: pw, first_name: name }),
@@ -5313,7 +5323,7 @@
             timerEl.textContent = "Resend in " + s + "s";
             const iv = setInterval(() => { s--; if (s <= 0) { clearInterval(iv); timerEl.textContent = ""; resendBtn.style.display = ""; } else timerEl.textContent = "Resend in " + s + "s"; }, 1000);
             resendBtn.onclick = async () => {
-              await fetch("https://api.tickerscope.xyz/api/auth/otp/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }), credentials: "include" });
+              await fetch(TS_API + "/api/auth/otp/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }), credentials: "include" });
               s = 60; resendBtn.style.display = "none"; timerEl.textContent = "Resend in 60s";
               $("#caOtpBoxes").querySelectorAll(".otp-digit").forEach(b => { b.value = ""; });
               document.querySelector("#caOtpBoxes .otp-digit").focus();
@@ -5333,7 +5343,7 @@
         try {
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), 45000);
-          const r = await fetch("https://api.tickerscope.xyz/api/auth/register/verify", {
+          const r = await fetch(TS_API + "/api/auth/register/verify", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ email, otp }),
@@ -5345,6 +5355,7 @@
           btn.classList.remove("load");
           btn.classList.add("ok");
           drawCk(btn);
+          forgetOldToken();
           setTimeout(() => { window.location.href = "/dashboard"; }, 800);
         } catch (e) {
           btn.classList.remove("load");
@@ -5594,7 +5605,7 @@
 
       /* ── Check auth state and update nav ── */
       (function() {
-        var api = "https://api.tickerscope.xyz/api";
+        var api = TS_API + "/api";
         fetch(api + "/auth/me", { credentials: "include" })
           .then(function(r) { return r.ok ? r.json() : null; })
           .then(function(user) {

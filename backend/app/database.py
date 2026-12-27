@@ -20,12 +20,17 @@ def _utcnow():
 
 # Database setup — echo=False suppresses connection-pool ROLLBACK noise.
 # Set echo=settings.DEBUG only if you need raw SQL logging for debugging.
-_is_pg = settings.DATABASE_URL.startswith("postgresql")
+# Heroku/Render-style "postgres://" URLs are rejected by SQLAlchemy 1.4+.
+_db_url = settings.DATABASE_URL
+if _db_url.startswith("postgres://"):
+    _db_url = "postgresql://" + _db_url[len("postgres://"):]
+_is_pg = _db_url.startswith("postgresql")
 engine = create_engine(
-    settings.DATABASE_URL,
+    _db_url,
     connect_args={"check_same_thread": False} if not _is_pg else {},
     echo=False,
-    pool_pre_ping=False,
+    # Neon drops idle connections; without the ping the next request gets a 500.
+    pool_pre_ping=_is_pg,
     # PostgreSQL: pool settings for Neon serverless (connections are transient)
     **({"pool_size": 3, "max_overflow": 5, "pool_timeout": 10, "pool_recycle": 180} if _is_pg else {}),
 )
@@ -402,6 +407,22 @@ def _auto_migrate():
                     pass
 
 
+def _ensure_guest_user():
+    """Guest mode stores rows under user_id 0. watchlist.user_id has a foreign key,
+    which PostgreSQL enforces, so the row must exist (inactive: nobody can log in)."""
+    db = SessionLocal()
+    try:
+        if db.get(User, 0) is None:
+            db.add(User(id=0, username="__guest__", email="guest@tickerscope.local",
+                        hashed_password="", first_name="Guest", is_active=False))
+            db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Could not create guest user row: %s", exc)
+    finally:
+        db.close()
+
+
 def init_db():
     """Initialize database with all tables"""
     try:
@@ -411,6 +432,7 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_outcome_generated_at ON intraday_signals(outcome, generated_at)"))
             conn.commit()
         _auto_migrate()
+        _ensure_guest_user()
         logger.info("Database tables created successfully (%s)", "PostgreSQL" if _is_pg else "SQLite")
         return True
     except Exception as e:

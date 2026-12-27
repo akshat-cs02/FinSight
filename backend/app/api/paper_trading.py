@@ -42,7 +42,7 @@ def trade_history(
     user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return get_positions(db, str(user.id), status=None, limit=limit)
+    return get_positions(db, str(user.id), status="CLOSED", limit=limit)
 
 
 @router.post("/reset")

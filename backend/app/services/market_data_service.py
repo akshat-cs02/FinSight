@@ -16,6 +16,10 @@ import pandas as pd
 
 # ─── Shared thread pool for parallel market data fetches ─────────────────────
 _mds_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="mds_worker")
+# Separate pool for the yfinance calls made INSIDE get_stock_quote(). Those run on
+# _mds_executor workers, so submitting them to the same pool deadlocks: with 10+
+# symbols every worker waits for a sub-task that has no free worker to run on.
+_yf_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="yf_worker")
 
 # ─── Quote price cache (10 s TTL, max 512 entries) ───────────────────────────
 from app.utils.bounded_cache import BoundedCache
@@ -258,6 +262,10 @@ SYMBOL_ALIAS = {
     "USOIL": "CL=F", "WTIUSD": "CL=F", "WTI": "CL=F",
     "UKOIL": "BZ=F", "BRENTUSD": "BZ=F", "BRENT": "BZ=F",
     "NATGAS": "NG=F", "NGAS": "NG=F",
+    # Indian indices: search returns NIFTY.NS etc., Yahoo only knows the ^ codes
+    "NIFTY": "^NSEI", "NIFTY.NS": "^NSEI", "NIFTY50": "^NSEI",
+    "SENSEX": "^BSESN", "SENSEX.BO": "^BSESN",
+    "BANKNIFTY": "^NSEBANK", "BANKNIFTY.NS": "^NSEBANK",
 }
 
 
@@ -323,7 +331,8 @@ def get_stock_quote(symbol: str) -> dict:
     yf_symbol = resolve_symbol(symbol)
     cached = _price_cache.get(yf_symbol)
     if cached is not None:
-        return cached
+        # XAUUSD, GOLD and GC=F share one cache slot: answer with the asked symbol.
+        return {**cached, "symbol": symbol.upper()}
 
     # ── TradingView first ─────────────────────────────────────────────────────
     try:
@@ -339,7 +348,7 @@ def get_stock_quote(symbol: str) -> dict:
     # ── yfinance fallback (full info: 52w, dividend, currency, exchange) ───────
     ticker = yf.Ticker(yf_symbol)
     try:
-        future = _mds_executor.submit(lambda: ticker.history(period="5d", interval="1d"))
+        future = _yf_executor.submit(lambda: ticker.history(period="5d", interval="1d"))
         done, _ = futures_wait([future], timeout=10.0, return_when=FIRST_COMPLETED)
         hist = future.result() if done else pd.DataFrame()
         if not done:
@@ -368,7 +377,7 @@ def get_stock_quote(symbol: str) -> dict:
 
     info = {}
     try:
-        future = _mds_executor.submit(lambda: ticker.info or {})
+        future = _yf_executor.submit(lambda: ticker.info or {})
         done, _ = futures_wait([future], timeout=8.0, return_when=FIRST_COMPLETED)
         if done:
             info = future.result() or {}
@@ -387,19 +396,50 @@ def get_stock_quote(symbol: str) -> dict:
         "high": float(latest["High"]),
         "low": float(latest["Low"]),
         "previous_close": float(prev_close),
-        "volume": int(latest["Volume"]),
+        "volume": int(latest["Volume"]) if pd.notna(latest["Volume"]) else 0,
         "market_cap": info.get("marketCap"),
         "pe_ratio": info.get("trailingPE"),
-        "dividend_yield": info.get("dividendYield"),
+        # yfinance reports percent (0.38 = 0.38 %); the app uses fractions.
+        "dividend_yield": info["dividendYield"] / 100 if info.get("dividendYield") else None,
         "fifty_two_week_high": info.get("fiftyTwoWeekHigh"),
         "fifty_two_week_low": info.get("fiftyTwoWeekLow"),
-        "currency": info.get("currency", "USD"),
+        "currency": info.get("currency") or guess_currency(yf_symbol),
         "exchange": info.get("exchange"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "source": "yfinance",
     }
-    _price_cache.set(yf_symbol, result)
+    # Key by the REQUESTED symbol: yf_symbol may have gained a .NS/.BO suffix above
+    # and would never be looked up again.
+    _price_cache.set(resolve_symbol(symbol), result)
     return result
+
+
+_fx_cache: dict[str, tuple[float, float]] = {}
+_FX_TTL = 600.0
+_USD_QUOTED = {"EUR", "GBP", "AUD", "NZD"}   # quoted as CURUSD; the rest as USDCUR
+
+
+def fx_to_usd(currency: str | None) -> float | None:
+    """USD value of one unit of `currency`, or None when no rate is available."""
+    cur = currency or "USD"
+    if cur in ("GBp", "GBX"):                 # London prices are in pence
+        gbp = fx_to_usd("GBP")
+        return gbp / 100 if gbp else None
+    cur = cur.upper()
+    if cur in ("USD", "USDT", "USDC"):
+        return 1.0
+    hit = _fx_cache.get(cur)
+    if hit and time.monotonic() - hit[1] < _FX_TTL:
+        return hit[0]
+    try:
+        direct = cur in _USD_QUOTED
+        price = float(get_stock_quote(f"{cur}USD=X" if direct else f"USD{cur}=X")["price"])
+        rate = price if direct else 1.0 / price
+    except Exception as exc:
+        logger.warning("FX rate for %s unavailable: %s", cur, exc)
+        return hit[0] if hit else None        # a slightly old rate beats none
+    _fx_cache[cur] = (rate, time.monotonic())
+    return rate
 
 
 def get_historical_data(symbol: str, period: str = "1y") -> dict:
@@ -426,6 +466,7 @@ def get_historical_data(symbol: str, period: str = "1y") -> dict:
     if hist.empty:
         raise ValueError(f"No historical data for {symbol}")
 
+    hist = hist.dropna(subset=["Open", "High", "Low", "Close"])  # NaN is invalid JSON
     data = []
     for idx, row in hist.iterrows():
         data.append({
@@ -462,6 +503,10 @@ def guess_currency(symbol: str) -> str:
     s = symbol.upper()
     if s.endswith("-USD"):           # crypto pairs
         return "USD"
+    if len(s) == 8 and s.endswith("=X"):   # forex: USDINR=X is priced in INR
+        return s[3:6]
+    if s in ("^NSEI", "^BSESN", "^NSEBANK"):
+        return "INR"
     for suffix, cur in SUFFIX_CURRENCY.items():
         if s.endswith(suffix):
             return cur

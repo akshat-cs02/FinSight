@@ -126,7 +126,9 @@ export default function Navbar() {
     }
   }, [showUserMenu])
 
-  const handleLogout = () => { logout(); window.location.href = '/'; }
+  // Wait for the server to clear the cookies: navigating at once cancels the request
+  // and the user is still signed in on the next page.
+  const handleLogout = async () => { await logout(); window.location.href = '/' }
 
   // GSAP hover animations for logout button
   const logoutBtnRef = useRef<HTMLButtonElement>(null)
@@ -245,10 +247,12 @@ export default function Navbar() {
           {/* Bell */}
           <button
             className="relative w-9 h-9 rounded-lg border flex items-center justify-center transition-all duration-300 p-2.5"
-            title="Notifications"
+            title={alertCount > 0 ? `${alertCount} watchlist signal${alertCount > 1 ? 's' : ''} today` : 'No new notifications'}
           >
             <Bell size={16} />
-            <span ref={bellDotRef} className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-gold" />
+            {alertCount > 0 && (
+              <span ref={bellDotRef} className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-gold" />
+            )}
           </button>
 
           {/* Logout / Sign In button */}

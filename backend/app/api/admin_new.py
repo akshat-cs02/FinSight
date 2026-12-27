@@ -4,8 +4,10 @@ All endpoints require is_admin=True.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+from datetime import datetime
 from typing import Optional
 
 import joblib
@@ -15,11 +17,14 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import (
-    AuditLog, IntradaySignal, Portfolio, Prediction, User, get_db,
+    AuditLog, BrokerAccount, BrokerOrder, IntradaySignal, PaperAccount, PaperPosition,
+    Portfolio, Prediction, User, get_db,
 )
 from app.security import get_current_admin as _base_admin
 from app.rate_limit import sliding_window_check
 from app.services import prediction_service as preds
+from app.services import signal_service
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -45,7 +50,7 @@ class RetrainRequest(BaseModel):
 # ============ User management ============
 @router.get("/users")
 def list_users(admin: User = Depends(get_current_admin), db: Session = Depends(get_db)):
-    rows = db.query(User).all()
+    rows = db.query(User).filter(User.id != 0).all()
     return {
         "count": len(rows),
         "users": [
@@ -77,6 +82,19 @@ def toggle_active(user_id: int, admin: User = Depends(get_current_admin),
     return {"user_id": u.id, "is_active": u.is_active}
 
 
+def _delete_user_data(db: Session, user_id: int) -> None:
+    """Remove everything a user owns. SQLite reuses freed ids, so leftovers would
+    show up in the next account; on PostgreSQL the watchlist FK blocks the delete."""
+    uid = str(user_id)
+    pids = [p for (p,) in db.query(Portfolio.id).filter(Portfolio.user_id == user_id)]
+    if pids:
+        db.query(PortfolioStock).filter(PortfolioStock.portfolio_id.in_(pids)).delete(synchronize_session=False)
+    db.query(Portfolio).filter(Portfolio.user_id == user_id).delete()
+    db.query(WatchlistItem).filter(WatchlistItem.user_id == user_id).delete()
+    for model in (PaperPosition, PaperAccount, BrokerOrder, BrokerAccount):
+        db.query(model).filter(model.user_id == uid).delete()
+
+
 @router.delete("/users/{user_id}")
 def delete_user(user_id: int, admin: User = Depends(get_current_admin),
                 db: Session = Depends(get_db)):
@@ -85,7 +103,9 @@ def delete_user(user_id: int, admin: User = Depends(get_current_admin),
     u = db.query(User).filter(User.id == user_id).first()
     if not u:
         raise HTTPException(404, "User not found")
-    db.query(Portfolio).filter(Portfolio.user_id == user_id).delete()
+    if user_id == 0:
+        raise HTTPException(400, "The guest user is required by the system")
+    _delete_user_data(db, user_id)
     db.delete(u)
     db.commit()
     return {"deleted": user_id}
@@ -174,7 +194,7 @@ def retrain(req: RetrainRequest, background_tasks: BackgroundTasks,
 # ============ System stats ============
 @router.get("/stats")
 def system_stats(admin: User = Depends(get_current_admin), db: Session = Depends(get_db)):
-    total_users = db.query(User).count()
+    total_users = db.query(User).filter(User.id != 0).count()
     active_users = db.query(User).filter(User.is_active == True).count()
     total_portfolios = db.query(Portfolio).count()
     total_predictions = db.query(Prediction).count()
@@ -221,7 +241,7 @@ def list_signals(
                 "signal": r.signal, "entry": r.entry, "sl": r.sl, "tp": r.tp,
                 "confidence": r.confidence, "timeframe": r.timeframe,
                 "kill_zone": r.kill_zone, "htf_bias": r.htf_bias,
-                "generated_at": r.generated_at.isoformat() + "Z" if r.generated_at else None,
+                "generated_at": iso_utc(r.generated_at) if r.generated_at else None,
                 "outcome": r.outcome, "pnl_r": r.pnl_r,
                 "is_hidden": getattr(r, 'is_hidden', False),
             }
@@ -239,6 +259,7 @@ def toggle_hide_signal(signal_id: int, admin: User = Depends(get_current_admin),
         raise HTTPException(404, "Signal not found")
     row.is_hidden = not getattr(row, 'is_hidden', False)
     db.commit()
+    signal_service.drop_cached_signals({row.id})
     return {"id": row.id, "symbol": row.symbol, "is_hidden": row.is_hidden}
 
 
@@ -251,6 +272,7 @@ def delete_signal(signal_id: int, admin: User = Depends(get_current_admin),
         raise HTTPException(404, "Signal not found")
     db.delete(row)
     db.commit()
+    signal_service.drop_cached_signals({signal_id})
     return {"deleted": signal_id}
 
 
@@ -299,10 +321,20 @@ _TABLE_MAP: dict[str, type] = {
 }
 
 
+# Credentials never leave the server, not even to admins.
+_SECRET_COLS = {
+    "hashed_password", "email_verification_token", "password_reset_token", "visitor_token",
+}
+
+
+def _visible_cols(model) -> list:
+    return [c for c in model.__table__.columns if c.name not in _SECRET_COLS]
+
+
 def _row_to_dict(row) -> dict:
     """Convert a SQLAlchemy row to a JSON-safe dict."""
     d = {}
-    for col in row.__table__.columns:
+    for col in _visible_cols(row):
         val = getattr(row, col.name)
         if val is None:
             d[col.name] = None
@@ -324,7 +356,7 @@ def db_tables(admin: User = Depends(get_current_admin)):
                 count = session.query(model).count()
             except Exception:
                 count = 0
-            cols = [c.name for c in model.__table__.columns]
+            cols = [c.name for c in _visible_cols(model)]
             tables.append({"name": name, "rows": count, "columns": cols})
         total_rows = sum(t["rows"] for t in tables)
         return {"tables": tables, "total_tables": len(tables), "total_rows": total_rows}
@@ -354,7 +386,7 @@ def db_table_rows(
         # Search across all string/text columns
         if search:
             from sqlalchemy import or_
-            text_cols = [c for c in model.__table__.columns
+            text_cols = [c for c in _visible_cols(model)
                          if c.type.__class__.__name__ in ("String", "Text")]
             if text_cols:
                 like = f"%{search}%"
@@ -363,7 +395,7 @@ def db_table_rows(
         total = q.count()
 
         # Sort
-        if sort_by and hasattr(model, sort_by):
+        if sort_by in {c.name for c in _visible_cols(model)}:
             col = getattr(model, sort_by)
             q = q.order_by(col.desc() if sort_dir == "desc" else col.asc())
         else:
@@ -374,7 +406,7 @@ def db_table_rows(
         # Paginate
         rows = q.offset((page - 1) * per_page).limit(per_page).all()
 
-        columns = [c.name for c in model.__table__.columns]
+        columns = [c.name for c in _visible_cols(model)]
         return {
             "table": table_name,
             "columns": columns,
@@ -446,7 +478,7 @@ def db_summary(admin: User = Depends(get_current_admin)):
 # ────────────────────────────────────────────────────────────────────────────
 
 # Columns that should NEVER be editable through the generic DB editor
-_READONLY_COLS = {"id", "created_at", "updated_at"}
+_READONLY_COLS = {"id", "created_at", "updated_at"} | _SECRET_COLS
 
 
 def _get_model_or_404(table_name: str):
@@ -457,16 +489,26 @@ def _get_model_or_404(table_name: str):
 
 
 def _coerce_value(col, raw):
-    """Coerce a raw JSON value to the Python type expected by the column."""
+    """Coerce a raw JSON value (the editor sends strings) to the column's type."""
     if raw is None:
         return None
-    if col.type.__class__.__name__ == "Boolean":
-        return bool(raw)
-    if col.type.__class__.__name__ in ("Integer", "Float"):
-        try:
-            return type(col.type.python_type)(raw) if hasattr(col.type, 'python_type') else raw
-        except (ValueError, TypeError):
-            return raw
+    kind = col.type.__class__.__name__
+    try:
+        if kind == "Boolean":
+            if isinstance(raw, str):
+                return {"true": True, "1": True, "yes": True,
+                        "false": False, "0": False, "no": False}[raw.strip().lower()]
+            return bool(raw)
+        if kind == "Integer":
+            return int(raw)
+        if kind == "Float":
+            return float(raw)
+        if kind == "DateTime":
+            return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if kind == "JSON" and isinstance(raw, str):
+            return json.loads(raw)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(400, f"Invalid {kind} value for '{col.name}': {raw!r}")
     return raw
 
 
@@ -556,6 +598,12 @@ def db_delete_row(
         row = session.query(model).filter(model.id == row_id).first()
         if not row:
             raise HTTPException(404, f"Row {row_id} not found in {table_name}")
+        if table_name == "users":
+            if row_id == 0 or str(row_id) == admin.id:
+                raise HTTPException(400, "This user cannot be deleted")
+            _delete_user_data(session, row_id)
+        elif table_name == "portfolios":
+            session.query(PortfolioStock).filter(PortfolioStock.portfolio_id == row_id).delete()
         session.delete(row)
         session.commit()
         return {"ok": True, "deleted": row_id, "table": table_name}

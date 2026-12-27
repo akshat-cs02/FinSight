@@ -13,6 +13,7 @@ import secrets
 from sqlalchemy.orm import Session
 
 from app.database import BrokerAccount, BrokerOrder, BrokerSymbolMap, IntradaySignal
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger("tickerscope.broker")
 
@@ -149,8 +150,8 @@ def order_summary(o: BrokerOrder) -> dict:
         "close_price": o.close_price,
         "pnl": o.pnl,
         "error": o.error,
-        "created_at": o.created_at.isoformat() + ("Z" if o.created_at else ""),
-        "updated_at": o.updated_at.isoformat() + ("Z" if o.updated_at else ""),
+        "created_at": iso_utc(o.created_at) if o.created_at else None,
+        "updated_at": iso_utc(o.updated_at) if o.updated_at else None,
     }
 
 
@@ -213,7 +214,7 @@ def account_payload(acct: BrokerAccount) -> dict:
         "max_positions": acct.max_positions,
         "daily_loss_limit": acct.daily_loss_limit,
         "allowlist": acct.allowlist or [ALL_MARKER],
-        "last_heartbeat": acct.last_heartbeat.isoformat() + "Z" if acct.last_heartbeat else None,
+        "last_heartbeat": iso_utc(acct.last_heartbeat) if acct.last_heartbeat else None,
         "gateway_ip": acct.gateway_ip,
-        "created_at": acct.created_at.isoformat() + ("Z" if acct.created_at else ""),
+        "created_at": iso_utc(acct.created_at) if acct.created_at else None,
     }

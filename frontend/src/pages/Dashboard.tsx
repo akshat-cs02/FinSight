@@ -33,6 +33,9 @@ const PaperTrading = lazy(() => import('@/components/PaperTradingDashboard'))
 
 gsap.registerPlugin(ScrollTrigger)
 
+// Must be shorter than the 60 s poll below, or every other poll is a cache hit.
+const CACHE_TTL = 50_000
+
 /* ─── Skeleton ─── */
 function Skeleton({ className = '' }: { className?: string }) {
   return <div className={`skeleton ${className}`} />
@@ -135,10 +138,10 @@ export default function DashboardPage() {
     // Fire ALL initial requests in parallel with Promise.allSettled
     // Each result is processed independently — partial data shows as it arrives
     Promise.allSettled([
-      requestCache('dashboard.status', () => dashboardService.getMarketStatus(), 60_000),
-      requestCache('dashboard.indices', () => dashboardService.getMarketSummary().then((d) => d.indices), 60_000),
-      requestCache('dashboard.portfolio', () => portfolioService.getSummary(), 60_000),
-      requestCache('dashboard.news', () => newsService.getNews(6), 60_000),
+      requestCache('dashboard.status', () => dashboardService.getMarketStatus(), CACHE_TTL),
+      requestCache('dashboard.indices', () => dashboardService.getMarketSummary().then((d) => d.indices), CACHE_TTL),
+      requestCache('dashboard.portfolio', () => portfolioService.getSummary(), CACHE_TTL),
+      requestCache('dashboard.news', () => newsService.getNews(6), CACHE_TTL),
     ]).then(([statusRes, indicesRes, portfolioRes, newsRes]) => {
       // Process each result independently — data appears as soon as it arrives
       if (statusRes.status === 'fulfilled') {
@@ -161,9 +164,9 @@ export default function DashboardPage() {
 
     const id = setInterval(() => {
       Promise.allSettled([
-        requestCache('dashboard.status', () => dashboardService.getMarketStatus(), 60_000),
-        requestCache('dashboard.indices', () => dashboardService.getMarketSummary().then((d) => d.indices), 60_000),
-        requestCache('dashboard.portfolio', () => portfolioService.getSummary(), 60_000),
+        requestCache('dashboard.status', () => dashboardService.getMarketStatus(), CACHE_TTL),
+        requestCache('dashboard.indices', () => dashboardService.getMarketSummary().then((d) => d.indices), CACHE_TTL),
+        requestCache('dashboard.portfolio', () => portfolioService.getSummary(), CACHE_TTL),
       ]).then(([s, i, p]) => {
         if (s.status === 'fulfilled') setStatus(s.value)
         if (i.status === 'fulfilled') setIndices(i.value)
@@ -186,9 +189,9 @@ export default function DashboardPage() {
     // Fire all market data requests in parallel
     const load = () => {
       Promise.allSettled([
-        requestCache(`dashboard.trending.${market}`, () => dashboardService.getTrending(market), 60_000),
-        requestCache(`dashboard.gainers.${market}`, () => dashboardService.getGainers(5, market), 60_000),
-        requestCache(`dashboard.losers.${market}`, () => dashboardService.getLosers(5, market), 60_000),
+        requestCache(`dashboard.trending.${market}`, () => dashboardService.getTrending(market), CACHE_TTL),
+        requestCache(`dashboard.gainers.${market}`, () => dashboardService.getGainers(5, market), CACHE_TTL),
+        requestCache(`dashboard.losers.${market}`, () => dashboardService.getLosers(5, market), CACHE_TTL),
       ]).then(([t, g, l]) => {
         if (t.status === 'fulfilled') setTrending(t.value)
         else setErrors((p) => ({ ...p, trending: t.reason?.message || 'Failed to load' }))
@@ -352,7 +355,7 @@ export default function DashboardPage() {
             <>
               <PriceDisplay price={portfolio.total_value} size="xl" className="text-[var(--text)]" animate />
               <p className={`text-xs mt-1.5 ${portfolio.total_gain_loss >= 0 ? 'text-green-400/60' : 'text-rose-400/60'}`}>
-                {portfolio.total_gain_loss >= 0 ? '+' : ''}{portfolio.total_gain_loss.toFixed(2)}% all-time
+                {portfolio.total_gain_loss >= 0 ? '+' : ''}{portfolio.total_gain_loss_percent.toFixed(2)}% all-time
               </p>
             </>
           )}

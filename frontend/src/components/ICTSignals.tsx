@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { TrendingUp, TrendingDown, Minus, RefreshCw, Shield, MoveRight, Landmark, Waves, BarChart2, Target, CandlestickChart } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import api from '@/services/api'
@@ -11,8 +11,8 @@ interface LiveSignal {
   signal: 'BUY' | 'SELL' | 'HOLD'
   price: number
   entry: number
-  sl: number
-  tp: number
+  sl: number | null   // null on HOLD
+  tp: number | null
   atr: number
   generated_at: string
 }
@@ -55,20 +55,23 @@ export default function ICTSignals({ symbol, currency = 'USD', onTrade }: Props)
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
+  const latest = useRef(symbol)
+  latest.current = symbol   // ignore a slow answer for a symbol we already left
+
   const load = async () => {
     setLoading(true)
     setErr(null)
     try {
-      const res = await api.get<LiveSignalsResponse>(`/backtest/${symbol.toUpperCase()}/live_signals`)
-      setData(res.data)
+      const res = await api.get<LiveSignalsResponse>(`/backtest/${symbol.toUpperCase()}/live_signals`, { timeout: 60_000 })
+      if (latest.current === symbol) setData(res.data)
     } catch (e: any) {
-      setErr(e.response?.data?.detail || e.message)
+      if (latest.current === symbol) setErr(e.response?.data?.detail || e.message)
     } finally {
-      setLoading(false)
+      if (latest.current === symbol) setLoading(false)
     }
   }
 
-  useEffect(() => { load() }, [symbol])
+  useEffect(() => { setData(null); load() }, [symbol])
 
   const signalColor = (s: string) =>
     s === 'BUY' ? 'text-emerald-400' : s === 'SELL' ? 'text-red-400' : 'text-gray-400'
@@ -116,8 +119,9 @@ export default function ICTSignals({ symbol, currency = 'USD', onTrade }: Props)
             const isLong = sig.signal === 'BUY'
             const isShort = sig.signal === 'SELL'
             const isHold = sig.signal === 'HOLD'
-            const slDist = Math.abs(sig.sl - sig.entry)
-            const tpDist = Math.abs(sig.tp - sig.entry)
+            const sl = sig.sl ?? sig.entry, tp = sig.tp ?? sig.entry
+            const slDist = Math.abs(sl - sig.entry)
+            const tpDist = Math.abs(tp - sig.entry)
             const rr = !isHold && slDist > 0 ? tpDist / slDist : null
 
             return (
@@ -149,16 +153,16 @@ export default function ICTSignals({ symbol, currency = 'USD', onTrade }: Props)
                     </div>
                     <div>
                       <div className="text-gray-500">SL</div>
-                      <div className="text-red-400 font-semibold">{formatPrice(sig.sl, currency)}</div>
+                      <div className="text-red-400 font-semibold">{formatPrice(sl, currency)}</div>
                       <div className="text-ink-500 text-xs">
-                        {sig.entry ? `${(Math.abs(sig.sl - sig.entry) / sig.entry * 100).toFixed(1)}%` : ''}
+                        {sig.entry ? `${(Math.abs(sl - sig.entry) / sig.entry * 100).toFixed(1)}%` : ''}
                       </div>
                     </div>
                     <div>
                       <div className="text-gray-500">TP</div>
-                      <div className="text-emerald-400 font-semibold">{formatPrice(sig.tp, currency)}</div>
+                      <div className="text-emerald-400 font-semibold">{formatPrice(tp, currency)}</div>
                       <div className="text-ink-500 text-xs">
-                        {sig.entry ? `${(Math.abs(sig.tp - sig.entry) / sig.entry * 100).toFixed(1)}%` : ''}
+                        {sig.entry ? `${(Math.abs(tp - sig.entry) / sig.entry * 100).toFixed(1)}%` : ''}
                       </div>
                     </div>
                   </div>
@@ -170,7 +174,7 @@ export default function ICTSignals({ symbol, currency = 'USD', onTrade }: Props)
                   </div>
                   {!isHold && onTrade && (
                     <button
-                      onClick={() => onTrade({ entry: sig.entry, sl: sig.sl, tp: sig.tp, strategy: sig.strategy, side: sig.signal as 'BUY' | 'SELL' })}
+                      onClick={() => onTrade({ entry: sig.entry, sl, tp, strategy: sig.strategy, side: sig.signal as 'BUY' | 'SELL' })}
                       className={`text-xs px-2 py-1 rounded font-semibold transition ${
                         isLong ? 'bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-300'
                                : 'bg-red-600/30 hover:bg-red-600/50 text-red-300'

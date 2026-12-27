@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react'
 import { TrendingUp, TrendingDown, RotateCcw, Briefcase } from 'lucide-react'
 import signalService, { PaperAccount, PaperPosition } from '@/services/signalService'
+import { formatPrice, guessCurrency } from '@/utils/currency'
+import toast from 'react-hot-toast'
 
 function Stat({ label, value, sub, color }: { label: string; value: string | number; sub?: string; color?: string }) {
   return (
@@ -14,7 +16,8 @@ function Stat({ label, value, sub, color }: { label: string; value: string | num
 
 function PositionRow({ pos }: { pos: PaperPosition }) {
   const isBuy = pos.direction === 'BUY'
-  const isWin = pos.status === 'CLOSED_TP'
+  const isWin = pos.pnl >= 0
+  const cur = guessCurrency(pos.symbol)
   const isOpen = pos.status === 'OPEN'
 
   return (
@@ -27,7 +30,7 @@ function PositionRow({ pos }: { pos: PaperPosition }) {
       </div>
       <div className="text-right">
         <div className="text-[var(--dim)] text-xs">
-          {pos.entry_price.toFixed(2)} → {pos.exit_price?.toFixed(2) || '...'}
+          {formatPrice(pos.entry_price, cur)} → {pos.exit_price != null ? formatPrice(pos.exit_price, cur) : '...'}
         </div>
         <div className={`font-mono text-xs ${isOpen ? 'text-[var(--dim)]' : isWin ? 'text-emerald-400' : 'text-red-400'}`}>
           {isOpen ? 'Open' : `${pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} (${pos.pnl_percent >= 0 ? '+' : ''}${pos.pnl_percent}%)`}
@@ -47,7 +50,7 @@ export default function PaperTradingDashboard() {
     try {
       const [acct, pos] = await Promise.all([
         signalService.getPaperAccount(),
-        signalService.getPaperPositions(tab === 'open' ? 'OPEN' : undefined),
+        tab === 'open' ? signalService.getPaperPositions('OPEN') : signalService.getPaperHistory(),
       ])
       setAccount(acct)
       setPositions(pos)
@@ -60,8 +63,13 @@ export default function PaperTradingDashboard() {
 
   const handleReset = async () => {
     if (!confirm('Reset paper account to $10,000? All positions will be closed.')) return
-    await signalService.resetPaperAccount()
-    load()
+    try {
+      await signalService.resetPaperAccount()
+      toast.success('Paper account reset')
+      load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.detail || 'Reset failed')
+    }
   }
 
   if (loading && !account) {
@@ -123,7 +131,7 @@ export default function PaperTradingDashboard() {
           onClick={() => setTab('open')}
           className={`px-3 py-1 rounded-md text-xs font-medium transition-all ${tab === 'open' ? 'bg-gold text-black' : 'text-[var(--dim)] hover:text-[var(--text)]'}`}
         >
-          Open ({positions.filter(p => p.status === 'OPEN').length})
+          Open ({account?.open_positions ?? 0})
         </button>
         <button
           onClick={() => setTab('history')}

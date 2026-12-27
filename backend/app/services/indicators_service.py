@@ -37,8 +37,10 @@ def calculate_indicators(symbol: str, period: str = "6mo") -> dict:
     if period not in PERIOD_MAP:
         period = "6mo"
 
-    ticker = yf.Ticker(symbol)
+    from app.services.market_data_service import resolve_symbol
+    ticker = yf.Ticker(resolve_symbol(symbol))
     df = ticker.history(period=PERIOD_MAP[period])
+    df = df.dropna(subset=["Close"])
     if df.empty:
         raise ValueError(f"No data for {symbol}")
 

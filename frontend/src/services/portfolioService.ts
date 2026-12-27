@@ -6,6 +6,8 @@ export interface Holding {
   quantity: number
   purchase_price: number
   current_price: number
+  /** Currency of this holding's prices; summary totals are in base_currency */
+  currency: string
   invested: number
   current_value: number
   gain_loss: number
@@ -21,6 +23,9 @@ export interface AllocationSlice {
 }
 
 export interface PortfolioSummary {
+  base_currency: string
+  /** Holdings left out of the totals because no FX rate was available */
+  fx_missing: string[]
   total_invested: number
   total_value: number
   total_gain_loss: number

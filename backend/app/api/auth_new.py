@@ -17,8 +17,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import random
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -33,7 +33,7 @@ from pydantic import BaseModel, EmailStr, Field
 from app.config import settings
 from app.rate_limit import limiter
 from app.security import (
-    create_access_token, create_refresh_token, decode_token,
+    cookie_options, create_access_token, create_refresh_token, decode_token,
     fingerprint_from_request,
 )
 from app.services.comm.email_service import render_template, send_email
@@ -62,14 +62,20 @@ def _cleanup_otp_store():
     if now - _OTP_LAST_CLEANUP[0] < 60:
         return
     _OTP_LAST_CLEANUP[0] = now
-    expired = [k for k, v in _otp_store.items() if now > v.get("expires_at", 0)]
-    for k in expired:
-        _otp_store.pop(k, None)
+    # Keep an entry until its send-rate window has passed too, otherwise the
+    # "max 3 codes per 10 minutes" limit resets as soon as the code expires.
+    with _otp_lock:
+        for k in [
+            k for k, v in _otp_store.items()
+            if now > v.get("expires_at", 0)
+            and all(now - t >= OTP_RATE_WINDOW for t in v.get("send_times", []))
+        ]:
+            _otp_store.pop(k, None)
 
 
 def _generate_otp() -> str:
     """Generate a 6-digit OTP."""
-    return f"{random.randint(0, 999999):06d}"
+    return f"{secrets.randbelow(1_000_000):06d}"
 
 
 def _store_otp(email: str, otp: str) -> None:
@@ -98,20 +104,19 @@ def _verify_otp(email: str, otp: str) -> bool:
         entry = _otp_store.get(email)
         if not entry:
             return False
-        if time.time() > entry.get("expires_at", 0):
-            _otp_store.pop(email, None)
-            return False
-        if entry.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
-            _otp_store.pop(email, None)
+        # Only the code is cleared; send_times stay so the rate limit holds.
+        if time.time() > entry.get("expires_at", 0) or entry.get("attempts", 0) >= OTP_MAX_ATTEMPTS:
+            entry["otp"] = None
             return False
         entry["attempts"] = entry.get("attempts", 0) + 1
-        return entry.get("otp") == otp
+        return bool(entry.get("otp")) and secrets.compare_digest(entry["otp"].encode(), otp.encode())
 
 
 def _consume_otp(email: str) -> None:
     """Remove OTP after successful verification."""
     with _otp_lock:
-        _otp_store.pop(email, None)
+        if email in _otp_store:
+            _otp_store[email]["otp"] = None
 
 
 def _otp_email_html(otp: str) -> str:
@@ -242,8 +247,12 @@ def _lookup_by_token_field(token: str, field: str) -> Optional[UserRecord]:
     try:
         if field == "email_verification":
             row = db.query(User).filter(User.email_verification_token == h).first()
+            if row and (row.email_verification_expires or 0) < time.time():
+                return None
         else:
             row = db.query(User).filter(User.password_reset_token == h).first()
+            if row and (row.password_reset_expires or 0) < time.time():
+                return None
         return user_store.from_sqlalchemy(row) if row else None
     finally:
         db.close()
@@ -271,33 +280,27 @@ def _send_welcome_email_bg(email: str, first_name: Optional[str]):
     send_email(email, subject, body, cta)
 
 
+def _set_auth_cookies(request: Request, response: Response, access: str, refresh: str) -> None:
+    """Set httpOnly cookies for tokens (XSS-safe: JS cannot read these)."""
+    opts = cookie_options(request)
+    response.set_cookie(
+        key="tickerscope_access", value=access, httponly=True, path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60, **opts,
+    )
+    response.set_cookie(
+        key="tickerscope_refresh", value=refresh, httponly=True, path="/api/auth/refresh",
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, **opts,
+    )
+
+
 def _issue_tokens(user: UserRecord, request: Optional[Request], response: Optional[Response] = None, verify: bool = True) -> TokenOut:
     fp = fingerprint_from_request(request) or None
     access  = create_access_token(user.id, fingerprint=fp)
     refresh = create_refresh_token(user.id)
     user_store.touch_last_login(user.id)
 
-    # Set httpOnly cookies for tokens (XSS-safe: JS cannot read these)
-    if response:
-        is_prod = settings.is_production()
-        response.set_cookie(
-            key="tickerscope_access",
-            value=access,
-            httponly=True,
-            secure=is_prod,
-            samesite="none",
-            max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            path="/",
-        )
-        response.set_cookie(
-            key="tickerscope_refresh",
-            value=refresh,
-            httponly=True,
-            secure=is_prod,
-            samesite="none",
-            max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
-            path="/api/auth/refresh",
-        )
+    if response is not None and request is not None:
+        _set_auth_cookies(request, response, access, refresh)
 
     return TokenOut(
         access_token=access,
@@ -307,13 +310,27 @@ def _issue_tokens(user: UserRecord, request: Optional[Request], response: Option
     )
 
 
+def _username_from_email(email: str) -> str:
+    """Turn the local part into a valid username ("a+b@x.com" -> "a_b")."""
+    base = re.sub(r"[^a-z0-9_.-]", "_", email.split("@")[0].lower())[:28]
+    return base if len(base) >= 3 else f"{base}_user"
+
+
+def _free_username(base: str) -> str:
+    name, n = base, 1
+    while user_store.get_user_by_username(name):
+        name = f"{base[:28]}{n}"
+        n += 1
+    return name
+
+
 # ============ Routes ============
 @router.post("/register", status_code=201)
 @limiter.limit("5/minute")
 async def register(req: RegisterIn, request: Request, background: BackgroundTasks):
     """Register new account — sends OTP to email. Account stays inactive until OTP verified."""
     email_norm = req.email.lower().strip()
-    username   = (req.username or email_norm.split("@")[0]).lower().strip()
+    username   = (req.username or _username_from_email(email_norm)).lower().strip()
 
     # Password complexity validation
     pwd = req.password
@@ -329,12 +346,27 @@ async def register(req: RegisterIn, request: Request, background: BackgroundTask
     # Validation
     if not _USERNAME_RE.match(username):
         raise HTTPException(400, "Username must be 3–32 chars [a-z0-9_.-]")
-    if user_store.get_user_by_email(email_norm):
+    existing = user_store.get_user_by_email(email_norm)
+    if existing and existing.is_email_verified:
         raise HTTPException(400, "An account with this email already exists.")
+    if existing:
+        # Signed up earlier but never entered the code. Let them start over instead
+        # of locking the address forever. The new code replaces the old one.
+        otp = _generate_otp()
+        _store_otp(email_norm, otp)
+        user_store.reset_unverified_user(
+            email_norm, password_hash=_pwd_hash(req.password),
+            first_name=req.first_name, last_name=req.last_name,
+        )
+        background.add_task(_send_otp_email, email_norm, otp)
+        return {"ok": True, "email": email_norm, "message": "OTP sent. Verify to activate account."}
     if user_store.get_user_by_username(username):
-        raise HTTPException(400, "That username is already taken.")
+        if req.username:
+            raise HTTPException(400, "That username is already taken.")
+        # Derived from the email (john@gmail vs john@yahoo): pick a free variant.
+        username = _free_username(username)
 
-    is_admin = bool(req.admin_key and req.admin_key == settings.ADMIN_API_KEY)
+    is_admin = bool(req.admin_key and secrets.compare_digest(req.admin_key.encode(), settings.ADMIN_API_KEY.encode()))
     user = await user_store.create_user(
         email=email_norm, password_hash=_pwd_hash(req.password),
         username=username, first_name=req.first_name, last_name=req.last_name,
@@ -370,9 +402,12 @@ async def register_verify(req: RegisterVerifyIn, request: Request, response: Res
     user = user_store.get_user_by_email(email_norm)
     if not user:
         raise HTTPException(400, "Account not found.")
+    if not user.is_active:
+        raise HTTPException(403, "Account disabled.")
 
-    # Mark email as verified
+    # Mark email as verified, then reload so the response reflects it
     user_store.mark_email_verified(email_norm)
+    user = user_store.get_user_by_email(email_norm)
 
     logger.info("Email verified for %s", email_norm)
     return _issue_tokens(user, request, response)
@@ -434,9 +469,8 @@ async def otp_send(request: Request, req: OtpSendIn, background: BackgroundTasks
     if not user.is_active:
         raise HTTPException(403, "Account disabled.")
 
-    if not getattr(user, "is_email_verified", False):
-        raise HTTPException(403, "Email not verified. Please register and verify first.")
-
+    # Unverified accounts may request a code too: the sign-up screen's "Resend"
+    # button lands here. /otp/verify still refuses them; /register/verify accepts it.
     otp = _generate_otp()
     try:
         _store_otp(email_norm, otp)
@@ -490,19 +524,9 @@ def refresh(request: Request, response: Response, token: Optional[str] = None):
     user = user_store.get_user_by_id(str(payload.get("sub")))
     if not user or not user.is_active:
         raise HTTPException(401, "Account not found or inactive.")
-    new_access = create_access_token(user.id)
+    new_access = create_access_token(user.id, fingerprint=fingerprint_from_request(request) or None)
     new_refresh = create_refresh_token(user.id)
-
-    # Update httpOnly cookies
-    is_prod = settings.is_production()
-    response.set_cookie(
-        key="tickerscope_access", value=new_access, httponly=True, secure=is_prod,
-        samesite="none", max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60, path="/",
-    )
-    response.set_cookie(
-        key="tickerscope_refresh", value=new_refresh, httponly=True, secure=is_prod,
-        samesite="none", max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, path="/api/auth/refresh",
-    )
+    _set_auth_cookies(request, response, new_access, new_refresh)
 
     return TokenOut(
         access_token=new_access,
@@ -557,7 +581,8 @@ async def forgot_password(request: Request, req: ForgotIn, background: Backgroun
 
 
 @router.post("/reset-password")
-async def reset_password(req: ResetIn):
+@limiter.limit("5/minute")
+async def reset_password(request: Request, req: ResetIn):
     pwd = req.new_password
     if len(pwd) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
@@ -590,6 +615,8 @@ async def me(request: Request):
     if not token:
         raise HTTPException(401, "Missing authentication token")
     payload = decode_token(token)
+    if payload.get("type") != "access":
+        raise HTTPException(401, "Wrong token type")
     user_id = payload.get("sub")
     user = user_store.get_user_by_id(str(user_id))
     if not user or not user.is_active:
@@ -601,16 +628,54 @@ async def me(request: Request):
 
 
 @router.post("/logout")
-async def logout(response: Response):
-    # Clear httpOnly cookies
-    response.delete_cookie("tickerscope_access", path="/")
-    response.delete_cookie("tickerscope_refresh", path="/api/auth/refresh")
+async def logout(request: Request, response: Response):
+    # Clear httpOnly cookies (attributes must match, or browsers ignore it)
+    opts = cookie_options(request)
+    response.delete_cookie("tickerscope_access", path="/", httponly=True, **opts)
+    response.delete_cookie("tickerscope_refresh", path="/api/auth/refresh", httponly=True, **opts)
     return {"ok": True}
 
 
 # ============ Google OAuth ============
 class GoogleAuthIn(BaseModel):
     credential: str  # Google ID token
+
+
+def _check_google_claims(data: dict) -> None:
+    """The token must be issued for OUR app and carry a verified email. Without the
+    audience check a token from any other Google app could sign in here."""
+    if not settings.GOOGLE_CLIENT_ID:
+        raise HTTPException(503, "Google sign-in is not configured.")
+    if data.get("aud") != settings.GOOGLE_CLIENT_ID:
+        raise HTTPException(401, "Google token audience mismatch.")
+    if str(data.get("email_verified", "")).lower() != "true":
+        raise HTTPException(401, "Google email is not verified.")
+
+
+async def _google_user(email: str, data: dict) -> UserRecord:
+    """Find or create the account for a verified Google email."""
+    user = user_store.get_user_by_email(email)
+    if user:
+        if not user.is_active:
+            raise HTTPException(403, "This account has been disabled. Please contact support.")
+        if not user.is_email_verified:
+            # The password on an unverified account was set by someone who never
+            # proved they own this address, so drop it before activating.
+            user_store.reset_unverified_user(email, password_hash="")
+            user_store.mark_email_verified(email)
+        return user_store.get_user_by_email(email)
+
+    await user_store.create_user(
+        email=email,
+        password_hash="",  # No password for Google accounts
+        username=_free_username(_username_from_email(email)),
+        first_name=data.get("given_name", ""),
+        last_name=data.get("family_name", ""),
+        is_admin=False,
+    )
+    user_store.mark_email_verified(email)  # Google already verified it
+    logger.info("Auto-registered Google user: %s", email)
+    return user_store.get_user_by_email(email)
 
 
 @router.post("/google", response_model=TokenOut)
@@ -635,42 +700,13 @@ async def google_login(req: GoogleAuthIn, request: Request, response: Response):
         logger.error("Google token verification failed: %s", exc)
         raise HTTPException(502, "Failed to verify Google token.")
 
-    # Validate audience
-    expected_aud = settings.GOOGLE_CLIENT_ID
-    if expected_aud and google_data.get("aud") != expected_aud:
-        raise HTTPException(401, "Google token audience mismatch.")
+    _check_google_claims(google_data)
 
     email = google_data.get("email", "").lower().strip()
     if not email:
         raise HTTPException(400, "Google account has no email.")
 
-    # Check if user exists
-    user = user_store.get_user_by_email(email)
-
-    if not user:
-        # Auto-register: create new account
-        first_name = google_data.get("given_name", "")
-        last_name = google_data.get("family_name", "")
-        username = email.split("@")[0]
-        # Ensure username is unique
-        base_username = username
-        counter = 1
-        while user_store.get_user_by_username(username):
-            username = f"{base_username}{counter}"
-            counter += 1
-
-        user = await user_store.create_user(
-            email=email,
-            password_hash="",  # No password for Google accounts
-            username=username,
-            first_name=first_name,
-            last_name=last_name,
-            is_admin=False,
-        )
-        # Mark email as verified (Google already verified it)
-        user_store.mark_email_verified(email)
-        logger.info("Auto-registered Google user: %s", email)
-
+    user = await _google_user(email, google_data)
     return _issue_tokens(user, request, response)
 
 
@@ -680,7 +716,8 @@ async def google_callback(code: str = "", state: str = "", request: Request = No
     from fastapi.responses import RedirectResponse
     import httpx
 
-    frontend_base = state or "https://tickerscope.xyz"
+    # `state` comes from the URL: only follow it to one of our own frontends.
+    frontend_base = state if state in settings.CORS_ORIGINS else "https://tickerscope.xyz"
 
     if not code:
         return RedirectResponse(url=f"{frontend_base}/app.html?error=no_code")
@@ -693,7 +730,7 @@ async def google_callback(code: str = "", state: str = "", request: Request = No
                 data={
                     "code": code,
                     "client_id": settings.GOOGLE_CLIENT_ID,
-                    "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET,
                     "grant_type": "authorization_code",
                     "redirect_uri": "https://api.tickerscope.xyz/api/auth/google/callback",
                 },
@@ -728,29 +765,12 @@ async def google_callback(code: str = "", state: str = "", request: Request = No
     if not email:
         return RedirectResponse(url=f"{frontend_base}/app.html?error=no_email")
 
-    # Find or create user
-    user = user_store.get_user_by_email(email)
-
-    if not user:
-        first_name = google_data.get("given_name", "")
-        last_name = google_data.get("family_name", "")
-        username = email.split("@")[0]
-        base_username = username
-        counter = 1
-        while user_store.get_user_by_username(username):
-            username = f"{base_username}{counter}"
-            counter += 1
-
-        user = await user_store.create_user(
-            email=email,
-            password_hash="",
-            username=username,
-            first_name=first_name,
-            last_name=last_name,
-            is_admin=False,
-        )
-        user_store.mark_email_verified(email)
-        logger.info("Auto-registered Google user via callback: %s", email)
+    try:
+        _check_google_claims(google_data)
+        user = await _google_user(email, google_data)
+    except HTTPException as exc:
+        logger.warning("Google callback rejected: %s", exc.detail)
+        return RedirectResponse(url=f"{frontend_base}/app.html?error=google_rejected")
 
     redirect_resp = RedirectResponse(url=f"{frontend_base}/app.html", status_code=302)
     _issue_tokens(user, request, redirect_resp)

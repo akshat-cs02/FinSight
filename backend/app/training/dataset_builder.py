@@ -34,7 +34,7 @@ from ta.volume import OnBalanceVolumeIndicator, MFIIndicator
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SYMBOLS = ["AAPL", "MSFT", "TSLA", "GOOGL", "RELIANCE.NS", "TCS.NS", "BTC-USD"]
-PERIOD_MAP = {"1y": "1y", "3y": "3y", "5y": "5y"}
+PERIOD_MAP = {"1y": "1y", "2y": "2y", "3y": "3y", "5y": "5y"}
 
 # -- Base feature set (unchanged order -- backwards compatible) ----------------
 FEATURE_COLS = [
@@ -80,7 +80,7 @@ def fetch_ohlcv(symbol: str, period: str = "3y") -> pd.DataFrame:
         raise ValueError(f"No data returned for {symbol}")
     df = df.rename(columns={"Open": "open", "High": "high", "Low": "low",
                             "Close": "close", "Volume": "volume"})
-    df = df[["open", "high", "low", "close", "volume"]].copy()
+    df = df[["open", "high", "low", "close", "volume"]].dropna(subset=["close"]).copy()
     df.index = pd.to_datetime(df.index)
     return df
 

@@ -85,6 +85,7 @@ function DatabaseExplorer() {
     if (typeof val === 'boolean') return val ? '✓' : '✗'
     if (typeof val === 'number') return val.toLocaleString()
     if (typeof val === 'string' && val.length > 120) return val.slice(0, 120) + '…'
+    if (typeof val === 'object') return JSON.stringify(val).slice(0, 120)
     return String(val)
   }
 
@@ -118,7 +119,8 @@ function DatabaseExplorer() {
   const startEdit = (row: Record<string, any>) => {
     setEditingId(row.id)
     const mapped: Record<string, string> = {}
-    EDITABLE_COLS.forEach((c) => { mapped[c] = row[c] != null ? String(row[c]) : '' })
+    EDITABLE_COLS.forEach((c) => { const v = row[c]
+      mapped[c] = v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v) })
     setEditRow(mapped)
   }
 
@@ -127,7 +129,13 @@ function DatabaseExplorer() {
     setSaving(true)
     try {
       const payload: Record<string, any> = {}
-      Object.entries(editRow).forEach(([k, v]) => { payload[k] = v === '' ? null : v })
+      // Send only what changed, so untouched columns are never rewritten
+      const before = rows.find((r) => r.id === editingId) ?? {}
+      Object.entries(editRow).forEach(([k, v]) => {
+        const b = before[k]
+        const old = b == null ? '' : typeof b === 'object' ? JSON.stringify(b) : String(b)
+        if (v !== old) payload[k] = v === '' ? null : v
+      })
       await adminService.dbUpdateRow(selected, editingId, payload)
       toast.success('Row updated!')
       setEditingId(null)

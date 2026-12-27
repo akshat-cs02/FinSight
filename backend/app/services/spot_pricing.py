@@ -119,6 +119,10 @@ def scale_prediction(result: dict) -> dict:
             result[dk] = {k: round(v * factor, 2) for k, v in d.items()
                           if isinstance(v, (int, float))}
 
+    ci = result.get("confidence_interval")
+    if isinstance(ci, (list, tuple)) and len(ci) == 3:   # (low, high, level)
+        result["confidence_interval"] = (round(ci[0] * factor, 2), round(ci[1] * factor, 2), ci[2])
+
     fc = result.get("forecast_7day")
     if isinstance(fc, list):
         for pt in fc:
@@ -169,3 +173,22 @@ def scale_ict_signals(symbol: str, payload: dict) -> dict:
             if isinstance(v, (int, float)):
                 sig[k] = round(v * factor, 2)
     return payload
+
+
+def scale_horizons(symbol: str, mh: dict) -> dict:
+    """Scale a multi-horizon result to spot. Returns a copy: `mh` is cached."""
+    if not is_spot_proxy(symbol):
+        return mh
+    factor = spot_factor(symbol, _current_futures_price(symbol))
+    if factor == 1.0:
+        return mh
+    out = dict(mh)
+    if isinstance(out.get("current_price"), (int, float)):
+        out["current_price"] = round(out["current_price"] * factor, 2)
+    keys = ("predicted_price", "entry_price", "stop_loss", "take_profit")
+    out["horizons"] = {
+        name: {k: round(v * factor, 2) if k in keys and isinstance(v, (int, float)) else v
+               for k, v in block.items()}
+        for name, block in (mh.get("horizons") or {}).items()
+    }
+    return out

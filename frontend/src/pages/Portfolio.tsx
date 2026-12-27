@@ -9,7 +9,6 @@ import SEO from '@/components/SEO'
 import PortfolioChart from '@/components/charts/PortfolioChart'
 import TradingViewWidget from '@/components/charts/TradingViewWidget'
 import PriceDisplay from '@/components/PriceDisplay'
-import { guessCurrency } from '@/utils/currency'
 import { API_URL } from '@/services/api'
 import toast from 'react-hot-toast'
 
@@ -120,7 +119,7 @@ export default function PortfolioPage() {
         <div>
           <div className="eyebrow">Portfolio Overview</div>
           <h1 className="text-3xl font-bold text-[var(--text)] font-display">Portfolio</h1>
-          <p className="text-[var(--dim)] text-sm mt-0.5">Track your holdings and performance</p>
+          <p className="text-[var(--dim)] text-sm mt-0.5">Track your holdings and performance. Totals are in USD.</p>
         </div>
         <div className="flex gap-2">
           <button onClick={() => setShowForm(!showForm)}
@@ -147,13 +146,13 @@ export default function PortfolioPage() {
           </div>
           <div>
             <label className="block text-xs text-[var(--dim)] mb-1">Quantity</label>
-            <input type="number" step="any" required value={form.quantity}
+            <input type="number" step="any" min="0" required value={form.quantity}
                    onChange={(e) => setForm({ ...form, quantity: e.target.value })}
                    className="bg-[var(--raised)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-sm text-[var(--text)] placeholder-[var(--faint)] w-32 focus:outline-none focus:border-gold/40 focus:ring-1 focus:ring-gold/20 transition-all duration-300" />
           </div>
           <div>
             <label className="block text-xs text-[var(--dim)] mb-1">Purchase Price</label>
-            <input type="number" step="any" required value={form.purchase_price}
+            <input type="number" step="any" min="0" required value={form.purchase_price}
                    onChange={(e) => setForm({ ...form, purchase_price: e.target.value })}
                    className="bg-[var(--raised)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-sm text-[var(--text)] placeholder-[var(--faint)] w-32 focus:outline-none focus:border-gold/40 focus:ring-1 focus:ring-gold/20 transition-all duration-300" />
           </div>
@@ -191,6 +190,12 @@ export default function PortfolioPage() {
             </div></Lift>
           </div>
 
+          {summary.fx_missing.length > 0 && (
+            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-amber-300 text-sm">
+              Exchange rate unavailable, so these are not in the totals: {summary.fx_missing.join(', ')}
+            </div>
+          )}
+
           <div ref={chartRef} className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
             <Lift className="card-accent card-surface2 p-5"><div ref={allocationRef}>
               <div className="eyebrow">Allocation</div>
@@ -208,7 +213,7 @@ export default function PortfolioPage() {
                     <div key={a.symbol} className="flex justify-between text-sm">
                       <span className="text-[var(--text)] font-medium">{a.symbol}</span>
                       <span className="text-white/60">
-                        <PriceDisplay price={a.value} currency={guessCurrency(a.symbol)} size="sm" />
+                        <PriceDisplay price={a.value} currency={summary.base_currency} size="sm" />
                         {' '}({a.percentage.toFixed(1)}%)
                       </span>
                     </div>
@@ -253,11 +258,11 @@ export default function PortfolioPage() {
                             </button>
                           </td>
                           <td className="text-right font-mono tabular-nums">{h.quantity.toFixed(2)}</td>
-                          <td className="text-right"><PriceDisplay price={h.purchase_price} currency={guessCurrency(h.symbol)} size="sm" /></td>
-                          <td className="text-right"><PriceDisplay price={h.current_price} currency={guessCurrency(h.symbol)} size="sm" color="default" animate /></td>
-                          <td className="text-right"><PriceDisplay price={h.current_value} currency={guessCurrency(h.symbol)} size="md" color="default" /></td>
+                          <td className="text-right"><PriceDisplay price={h.purchase_price} currency={h.currency} size="sm" /></td>
+                          <td className="text-right"><PriceDisplay price={h.current_price} currency={h.currency} size="sm" color="default" animate /></td>
+                          <td className="text-right"><PriceDisplay price={h.current_value} currency={h.currency} size="md" color="default" /></td>
                           <td className="text-right">
-                            <PriceDisplay price={h.gain_loss} currency={guessCurrency(h.symbol)} size="sm" color={h.gain_loss >= 0 ? 'gains' : 'losses'} showSign />
+                            <PriceDisplay price={h.gain_loss} currency={h.currency} size="sm" color={h.gain_loss >= 0 ? 'gains' : 'losses'} showSign />
                           </td>
                           <td className={`text-right font-mono tabular-nums ${h.gain_loss_percent >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                             {h.gain_loss_percent.toFixed(2)}%

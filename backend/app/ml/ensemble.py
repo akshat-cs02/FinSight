@@ -12,6 +12,8 @@ from typing import Optional
 
 import numpy as np
 
+from app.utils.formatting import round_price
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,9 +68,9 @@ def ensemble_weighted_average(
     }
 
     return {
-        "ensemble_price": round(ensemble, 2),
-        "model_predictions": {name: round(p, 2) for name, p in clipped},
-        "model_predictions_raw": {name: round(p, 2) for name, p in predictions},
+        "ensemble_price": round_price(ensemble),
+        "model_predictions": {name: round_price(p) for name, p in clipped},
+        "model_predictions_raw": {name: round_price(p) for name, p in predictions},
         "weights": weight_map,
         "models_used": [name for name, _ in clipped],
     }

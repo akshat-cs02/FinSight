@@ -32,11 +32,16 @@ function writeLS(key: string, data: unknown, expiresAt: number) {
   } catch {
     // Storage full — clear old entries
     try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i)
-        if (k?.startsWith(LS_PREFIX)) localStorage.removeItem(k)
-      }
+      removeLS('')
     } catch {}
+  }
+}
+
+/** Remove persisted entries whose key starts with `prefix` ('' = all) */
+function removeLS(prefix: string) {
+  // Snapshot the keys first: removing while indexing skips every other entry.
+  for (const k of Object.keys(localStorage)) {
+    if (k.startsWith(LS_PREFIX + prefix)) localStorage.removeItem(k)
   }
 }
 
@@ -100,6 +105,7 @@ export function getStaleCache<T>(key: string): T | null {
 /** Force-expire a specific key */
 export function invalidateCache(key: string) {
   store.delete(key)
+  try { localStorage.removeItem(LS_PREFIX + key) } catch {}
 }
 
 /** Force-expire all keys matching a prefix (e.g. 'dashboard.') */
@@ -107,10 +113,25 @@ export function invalidateCacheByPrefix(prefix: string) {
   for (const key of store.keys()) {
     if (key.startsWith(prefix)) store.delete(key)
   }
+  try { removeLS(prefix) } catch {}
 }
 
 /** Clear everything */
 export function clearCache() {
   store.clear()
   inflight.clear()
+  try { removeLS('') } catch {}
+}
+
+const OWNER_KEY = 'tickerscope_cache_owner'
+
+/** Drop everything cached for someone else (login, logout, account switch). */
+export function claimCache(userId: string) {
+  try {
+    if (localStorage.getItem(OWNER_KEY) === userId) return
+    clearCache()
+    localStorage.setItem(OWNER_KEY, userId)
+  } catch {
+    clearCache()
+  }
 }

@@ -1,7 +1,8 @@
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useRef, useState, useCallback } from 'react'
 import { TrendingUp, TrendingDown, Plus, Trash2, DollarSign, RefreshCw } from 'lucide-react'
 import api from '@/services/api'
-import { formatPrice } from '@/utils/currency'
+import toast from 'react-hot-toast'
+import { formatPrice, guessCurrency } from '@/utils/currency'
 import { formatLocalDateTime } from '@/utils/timezone'
 
 const STORAGE_KEY = 'tickerscope_paper_portfolio'
@@ -52,6 +53,7 @@ interface Props {
   suggestedSl?: number
   suggestedTp?: number
   suggestedStrategy?: string
+  suggestedSide?: 'BUY' | 'SELL'
 }
 
 export default function PaperTrading({
@@ -61,11 +63,12 @@ export default function PaperTrading({
   suggestedSl,
   suggestedTp,
   suggestedStrategy = '',
+  suggestedSide,
 }: Props) {
   const [portfolio, setPortfolio] = useState<PaperPortfolio>(loadPortfolio)
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({
-    side: 'BUY' as 'BUY' | 'SELL',
+    side: (suggestedSide ?? 'BUY') as 'BUY' | 'SELL',
     entry: suggestedEntry?.toFixed(4) ?? '',
     sl:    suggestedSl?.toFixed(4) ?? '',
     tp:    suggestedTp?.toFixed(4) ?? '',
@@ -78,14 +81,17 @@ export default function PaperTrading({
 
   // Update form when suggestions change (e.g. user clicks a different ICT signal)
   useEffect(() => {
+    if (suggestedEntry === undefined) return
+    setShowForm(true)
     setForm(f => ({
       ...f,
+      side:     suggestedSide ?? f.side,
       entry:    suggestedEntry?.toFixed(4) ?? f.entry,
       sl:       suggestedSl?.toFixed(4) ?? f.sl,
       tp:       suggestedTp?.toFixed(4) ?? f.tp,
       strategy: suggestedStrategy || f.strategy,
     }))
-  }, [suggestedEntry, suggestedSl, suggestedTp, suggestedStrategy])
+  }, [suggestedEntry, suggestedSl, suggestedTp, suggestedStrategy, suggestedSide])
 
   const persist = useCallback((p: PaperPortfolio) => {
     setPortfolio(p)
@@ -102,7 +108,7 @@ export default function PaperTrading({
     const updated: Record<string, number> = {}
     await Promise.all(openSymbols.map(async (sym) => {
       try {
-        const res = await api.get<{ price: number }>(`/stocks/${sym}/quote`)
+        const res = await api.get<{ price: number }>(`/stocks/${encodeURIComponent(sym)}`)
         updated[sym] = res.data.price
       } catch {}
     }))
@@ -110,7 +116,14 @@ export default function PaperTrading({
     setRefreshing(false)
   }, [symbol, portfolio.trades])
 
-  useEffect(() => { refreshPrices() }, [symbol])
+  // Poll while mounted, otherwise SL/TP could only trigger right after page load.
+  const refreshRef = useRef(refreshPrices)
+  refreshRef.current = refreshPrices
+  useEffect(() => {
+    refreshRef.current()
+    const id = setInterval(() => refreshRef.current(), 30_000)
+    return () => clearInterval(id)
+  }, [symbol])
 
   // Auto-close trades that have hit SL or TP
   useEffect(() => {
@@ -168,9 +181,11 @@ export default function PaperTrading({
     .filter(t => t.status === 'closed')
     .reduce((sum, t) => sum + (t.pnl ?? 0), 0)
 
-  const winCount  = closedTrades.filter(t => (t.pnl ?? 0) > 0).length
-  const lossCount = closedTrades.filter(t => (t.pnl ?? 0) <= 0).length
-  const winRate   = closedTrades.length ? ((winCount / closedTrades.length) * 100).toFixed(0) : '—'
+  // Count every closed trade; closedTrades is only the last 30 for the table
+  const allClosed = portfolio.trades.filter(t => t.status === 'closed')
+  const winCount  = allClosed.filter(t => (t.pnl ?? 0) > 0).length
+  const lossCount = allClosed.length - winCount
+  const winRate   = allClosed.length ? ((winCount / allClosed.length) * 100).toFixed(0) : '—'
 
   function openTrade(e: React.FormEvent) {
     e.preventDefault()
@@ -180,6 +195,13 @@ export default function PaperTrading({
     const riskPct = Math.min(Math.max(parseFloat(form.risk) || 2, 0.5), 10)
 
     if (!entry || !sl || !tp || sl === entry) return
+    const dir = form.side === 'BUY' ? 1 : -1
+    if ((entry - sl) * dir <= 0 || (tp - entry) * dir <= 0) {
+      toast.error(form.side === 'BUY'
+        ? 'For a BUY the stop must be below entry and the target above it'
+        : 'For a SELL the stop must be above entry and the target below it')
+      return
+    }
 
     const riskAmount = portfolio.capital * (riskPct / 100)
     const slDist = Math.abs(entry - sl)
@@ -203,7 +225,11 @@ export default function PaperTrading({
   }
 
   function closeTrade(trade: PaperTrade) {
-    const price = prices[trade.symbol] ?? trade.entry
+    const price = prices[trade.symbol]
+    if (!price) {
+      toast.error(`No live price for ${trade.symbol} yet, try again in a moment`)
+      return
+    }
     const pnl = trade.side === 'BUY'
       ? (price - trade.entry) * trade.qty
       : (trade.entry - price) * trade.qty
@@ -389,13 +415,13 @@ export default function PaperTrading({
                         <span className="text-xs text-[var(--faint)]">{formatLocalDateTime(t.openedAt)}</span>
                       </div>
                       <div className="flex flex-wrap gap-3 mt-2 text-xs">
-                        <div><span className="text-gray-500">Entry </span><span className="text-blue-300">{formatPrice(t.entry, currency)}</span></div>
-                        <div><span className="text-gray-500">SL </span><span className="text-red-400">{formatPrice(t.sl, currency)}</span></div>
-                        <div><span className="text-gray-500">TP </span><span className="text-emerald-400">{formatPrice(t.tp, currency)}</span></div>
+                        <div><span className="text-gray-500">Entry </span><span className="text-blue-300">{formatPrice(t.entry, t.symbol === symbol ? currency : guessCurrency(t.symbol))}</span></div>
+                        <div><span className="text-gray-500">SL </span><span className="text-red-400">{formatPrice(t.sl, t.symbol === symbol ? currency : guessCurrency(t.symbol))}</span></div>
+                        <div><span className="text-gray-500">TP </span><span className="text-emerald-400">{formatPrice(t.tp, t.symbol === symbol ? currency : guessCurrency(t.symbol))}</span></div>
                         <div><span className="text-gray-500">R:R </span><span className="text-[var(--text)]">1:{rr.toFixed(2)}</span></div>
                         <div><span className="text-gray-500">Qty </span><span className="text-[var(--text)]">{t.qty}</span></div>
                         {currentPrice && (
-                          <div><span className="text-gray-500">Now </span><span className="text-[var(--text)]">{formatPrice(currentPrice, currency)}</span></div>
+                          <div><span className="text-gray-500">Now </span><span className="text-[var(--text)]">{formatPrice(currentPrice, t.symbol === symbol ? currency : guessCurrency(t.symbol))}</span></div>
                         )}
                       </div>
                     </div>
@@ -449,8 +475,8 @@ export default function PaperTrading({
                       <span className={`px-1 rounded font-bold ${t.side === 'BUY' ? 'text-emerald-400' : 'text-red-400'}`}>{t.side}</span>
                     </td>
                     <td className="py-1.5 px-1 text-[var(--faint)]">{t.strategy || '—'}</td>
-                    <td className="py-1.5 px-1 text-right">{formatPrice(t.entry, currency)}</td>
-                    <td className="py-1.5 px-1 text-right">{t.closePrice ? formatPrice(t.closePrice, currency) : '—'}</td>
+                    <td className="py-1.5 px-1 text-right">{formatPrice(t.entry, t.symbol === symbol ? currency : guessCurrency(t.symbol))}</td>
+                    <td className="py-1.5 px-1 text-right">{t.closePrice ? formatPrice(t.closePrice, t.symbol === symbol ? currency : guessCurrency(t.symbol)) : '—'}</td>
                     <td className={`py-1.5 px-1 text-right font-bold ${(t.pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                       {(t.pnl ?? 0) >= 0 ? '+' : ''}${(t.pnl ?? 0).toFixed(2)}
                     </td>

@@ -8,7 +8,7 @@ Endpoints:
   GET    /api/watchlist/alerts     — today's signals on watchlist (auth required)
 """
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from typing import Optional
 
@@ -25,8 +25,8 @@ router = APIRouter()
 
 
 class AddWatchlistBody(BaseModel):
-    symbol: str
-    notes: Optional[str] = None
+    symbol: str = Field(min_length=1, max_length=30, pattern=r"\S")
+    notes: Optional[str] = Field(None, max_length=200)
 
 
 @router.get("")

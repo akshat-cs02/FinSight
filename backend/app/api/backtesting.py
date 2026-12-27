@@ -13,6 +13,7 @@ from app.services.backtesting_service import (
     run_all_strategies,
     get_live_signal,
     run_universe_leaderboard,
+    universe_running,
     STRATEGY_REGISTRY,
     UNIVERSE,
 )
@@ -114,7 +115,7 @@ def universe_leaderboard(
 
     if _universe_cache is None and not force:
         # Start computation in background
-        if background_tasks:
+        if background_tasks and not universe_running():
             background_tasks.add_task(run_universe_leaderboard, period, filter_news)
         return {
             "status": "computing",

@@ -67,6 +67,7 @@ async def create_user(*, email: str, password_hash: str,
         doc["_id"] = result.inserted_id
         logger.info("Created user %s (admin=%s) in Mongo", email, is_admin)
         return from_mongo(doc)
+    email = email.lower().strip()
     # Pure SQL fallback (using SQLAlchemy User row).
     from app.database import User
     user = User(
@@ -97,7 +98,7 @@ def get_user_by_email(email: str) -> Optional[UserRecord]:
     from app.database import User, SessionLocal
     db = SessionLocal()
     try:
-        u = db.query(User).filter(User.email == email).first()
+        u = db.query(User).filter(User.email == email.lower().strip()).first()
         return from_sqlalchemy(u) if u else None
     finally:
         db.close()
@@ -148,7 +149,7 @@ def set_verification_token(email: str, token_hash: str, ttl_seconds: int = 24 * 
     from app.database import User, SessionLocal
     db = SessionLocal()
     try:
-        row = db.query(User).filter(User.email == email).first()
+        row = db.query(User).filter(User.email == email.lower().strip()).first()
         if row:
             row.email_verification_token = token_hash
             row.email_verification_expires = datetime.now(timezone.utc).timestamp() + ttl_seconds
@@ -167,7 +168,7 @@ def mark_email_verified(email: str) -> None:
     from app.database import User, SessionLocal
     db = SessionLocal()
     try:
-        row = db.query(User).filter(User.email == email).first()
+        row = db.query(User).filter(User.email == email.lower().strip()).first()
         if row:
             row.is_email_verified = True
             row.email_verification_token = None
@@ -187,7 +188,7 @@ def set_password_reset_token(email: str, token_hash: str, ttl_seconds: int = 360
     from app.database import User, SessionLocal
     db = SessionLocal()
     try:
-        row = db.query(User).filter(User.email == email).first()
+        row = db.query(User).filter(User.email == email.lower().strip()).first()
         if row:
             row.password_reset_token = token_hash
             row.password_reset_expires = expires_at
@@ -211,7 +212,7 @@ def consume_password_reset_token(email: str, new_hash: str) -> bool:
     from app.database import User, SessionLocal
     db = SessionLocal()
     try:
-        row = db.query(User).filter(User.email == email).first()
+        row = db.query(User).filter(User.email == email.lower().strip()).first()
         if not row or not row.password_reset_token:
             return False
         if row.password_reset_expires < datetime.now(timezone.utc).timestamp():
@@ -220,6 +221,33 @@ def consume_password_reset_token(email: str, new_hash: str) -> bool:
         row.password_reset_token = None
         db.commit()
         return True
+    finally:
+        db.close()
+
+
+def reset_unverified_user(email: str, *, password_hash: str,
+                          first_name: Optional[str] = None,
+                          last_name: Optional[str] = None) -> None:
+    """Overwrite credentials of an account whose email was never verified."""
+    fields = {"hashed_password": password_hash}
+    if first_name is not None:
+        fields["first_name"] = first_name
+    if last_name is not None:
+        fields["last_name"] = last_name
+    if _mongo_enabled():
+        col("users").update_one(
+            {"email": email.lower().strip(), "is_email_verified": {"$ne": True}},
+            {"$set": fields},
+        )
+        return
+    from app.database import User, SessionLocal
+    db = SessionLocal()
+    try:
+        row = db.query(User).filter(User.email == email.lower().strip()).first()
+        if row and not row.is_email_verified:
+            for k, v in fields.items():
+                setattr(row, k, v)
+            db.commit()
     finally:
         db.close()
 

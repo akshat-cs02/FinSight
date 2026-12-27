@@ -49,7 +49,8 @@ class TestBaselines:
         preds = _baseline_last_price(y_true)
         assert preds[0] == 100.0
         assert preds[1] == 100.0
-        assert preds[2] == 100.0
+        assert preds[2] == 102.0
+        assert preds[3] == 101.0
 
     def test_sma_20_short(self):
         y_true = np.array([100.0, 102.0])

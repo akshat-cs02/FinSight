@@ -1,5 +1,6 @@
 import { create } from 'zustand'
-import api from '@/services/api'
+import api, { refreshSession } from '@/services/api'
+import { claimCache } from '@/utils/requestCache'
 import { pingVisitor, fetchVisitor, getStoredGuestUsername } from '@/services/visitorService'
 
 function getStoredToken(): string | null {
@@ -33,7 +34,7 @@ interface AuthState {
   login: (email: string, password: string) => Promise<User>
   register: (data: { username: string; email: string; password: string; admin_key?: string }) => Promise<void>
   googleLogin: (credential: string) => Promise<User>
-  logout: () => void
+  logout: () => Promise<void>
   bootstrap: () => Promise<void>
   refresh: () => Promise<boolean>
   pingVisitor: (path?: string) => Promise<void>
@@ -59,17 +60,20 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   bootstrap: async () => {
     // Try to recover session from stored JWT or httpOnly cookie via /me endpoint
-    const storedToken = getStoredToken()
+    const loadUser = () => api.get('/auth/me').then(({ data }) => (data?.id ? (data as User) : null))
+    let user: User | null = null
     try {
-      const { data } = await api.get('/auth/me')
-      if (data && data.id) {
-        set({ user: data as User, token: storedToken || 'cookie', initialized: true })
-      } else {
-        set({ user: GUEST_USER, initialized: true })
+      user = await loadUser()
+    } catch (e: any) {
+      // Access token expired: renew it once before treating the visitor as a guest.
+      if (e.response?.status === 401 && (await refreshSession())) {
+        user = await loadUser().catch(() => null)
       }
-    } catch {
-      set({ user: GUEST_USER, initialized: true })
     }
+    claimCache(user?.id ?? GUEST_USER.id)
+    set(user
+      ? { user, token: getStoredToken() || 'cookie', initialized: true }
+      : { user: GUEST_USER, token: null, initialized: true })
     // Try fetching visitor info from backend
     const visitor = await fetchVisitor()
     if (visitor) {
@@ -176,26 +180,25 @@ export const useAuthStore = create<AuthState>((set) => ({
       // Even if server call fails, clear local state
     }
     try { localStorage.removeItem('tickerscope_token') } catch {}
+    claimCache(GUEST_USER.id)
     sessionStorage.removeItem('tickerscope_from_landing')
     set({ user: GUEST_USER, token: null })
   },
 
   refresh: async () => {
-    try {
-      const { data } = await api.post('/auth/refresh')
-      if (data && data.access_token) {
-        try { localStorage.setItem('tickerscope_token', data.access_token) } catch {}
-        // Cookie was updated server-side; re-fetch user
-        const meRes = await api.get('/auth/me')
-        if (meRes.data && meRes.data.id) {
-          set({ user: meRes.data as User, token: data.access_token })
-        }
-        return true
-      }
-      return false
-    } catch {
-      set({ user: GUEST_USER, token: null })
-      return false
-    }
+    if (!(await refreshSession())) return false
+    set({ token: getStoredToken() || 'cookie' })
+    return true
   },
 }))
+
+// The session could not be renewed: stop showing the old account.
+window.addEventListener('tickerscope:session-expired', () => {
+  claimCache(GUEST_USER.id)
+  useAuthStore.setState({ user: GUEST_USER, token: null })
+})
+
+// Renew well before the 30-minute access token runs out while the tab is open.
+setInterval(() => {
+  if (useAuthStore.getState().user?.id !== GUEST_USER.id) useAuthStore.getState().refresh()
+}, 20 * 60_000)

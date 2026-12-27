@@ -19,6 +19,7 @@ from slowapi.middleware import SlowAPIMiddleware
 from app.config import settings
 from app.database import init_db
 from app.rate_limit import limiter
+from app.security import cookie_options
 from app.api import (
     stocks, market_new, portfolio_new, news_new, reports, prediction,
     auth_new, admin_new, ws, forex, backtesting, signals, watchlist, platform, visitor,
@@ -52,12 +53,16 @@ logger = logging.getLogger("tickerscope")
 
 
 async def _keep_alive_loop():
-    """Self-ping /health every 5 seconds to prevent Render free-tier sleep."""
-    base = os.environ.get("FINSIGHT_PUBLIC_URL", "http://127.0.0.1:8000")
+    """Ping our own public /health so Render's free tier does not sleep (it does
+    after 15 idle minutes). Render sets RENDER_EXTERNAL_URL itself; elsewhere set
+    KEEP_ALIVE_URL, or leave both unset to disable the loop."""
+    base = os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not base:
+        return
     url = f"{base.rstrip('/')}/health"
     async with httpx.AsyncClient(timeout=10) as client:
         while True:
-            await asyncio.sleep(5)
+            await asyncio.sleep(300)
             try:
                 r = await client.get(url)
                 logger.debug("Keep-alive ping %s -> %s", url, r.status_code)
@@ -82,7 +87,6 @@ async def lifespan(app: FastAPI):
     _bg_tasks.append(asyncio.create_task(background_signals_loop()))
     logger.info("Background signal refresh loop started")
     _bg_tasks.append(asyncio.create_task(_keep_alive_loop()))
-    logger.info("Keep-alive loop started (every 5s)")
     _bg_tasks.append(asyncio.create_task(background_data_warming_loop()))
     logger.info("Background data warming loop started (every 5s)")
     yield
@@ -129,27 +133,36 @@ _CSRF_EXEMPT_PATHS = {"/health", "/api/docs", "/api/redoc", "/api/openapi.json",
     "/auth/login", "/auth/register", "/auth/register/verify", "/auth/refresh",
     "/auth/forgot-password", "/auth/reset-password", "/auth/otp/send", "/auth/otp/verify",
     "/api/auth/google", "/auth/google",
-    "/api/auth/google/callback", "/auth/google/callback",
-    "/api/admin/models/retrain", "/admin/models/retrain",
-    "/api/admin/models/retrain/all", "/admin/models/retrain/all"}
+    "/api/visitor/ping",   # anonymous page counter, sent without the CSRF header
+    "/api/auth/google/callback", "/auth/google/callback"}
 
 @app.middleware("http")
 async def csrf_protection(request: Request, call_next):
     # Validate CSRF on state-changing requests (skip safe methods and exempt paths)
     if request.method not in _CSRF_SAFE_METHODS and request.url.path not in _CSRF_EXEMPT_PATHS:
+        # Browsers never attach an Authorization header on their own, so
+        # bearer-authenticated requests are not exposed to CSRF.
+        has_bearer = request.headers.get("authorization", "").lower().startswith("bearer ")
         cookie_token = request.cookies.get("csrf_token", "")
         header_token = request.headers.get("x-csrf-token", "")
         # Skip if no cookie was set yet (first request) or token matches
-        if cookie_token and cookie_token != header_token:
+        if not has_bearer and cookie_token and not secrets.compare_digest(
+            cookie_token.encode(), header_token.encode()
+        ):
             return JSONResponse(status_code=403, content={"detail": "CSRF token mismatch"})
     response = await call_next(request)
     # Always set csrf_token cookie if not present
-    if "csrf_token" not in request.cookies:
+    token = request.cookies.get("csrf_token")
+    if not token:
         token = secrets.token_hex(32)
         response.set_cookie(
             key="csrf_token", value=token,
-            httponly=False, secure=True, samesite="none", max_age=86400, path="/",
+            httponly=False, max_age=86400, path="/", **cookie_options(request),
         )
+    # A frontend on another origin (tickerscope.xyz vs api.tickerscope.xyz) cannot
+    # read this cookie from document.cookie, so also expose the token as a header.
+    # CORS lets only the allowed origins read it.
+    response.headers["X-CSRF-Token"] = token
     return response
 
 
@@ -159,6 +172,7 @@ app.add_middleware(
     allow_credentials=settings.CORS_CREDENTIALS,
     allow_methods=settings.CORS_METHODS,
     allow_headers=settings.CORS_HEADERS,
+    expose_headers=["X-CSRF-Token"],
 )
 
 

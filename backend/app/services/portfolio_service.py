@@ -48,9 +48,11 @@ def list_holdings(db: Session, user_id: int = None) -> list:
     mds.prefetch_quotes([s.symbol for s in stocks])
     result = []
     for s in stocks:
+        currency = mds.guess_currency(mds.resolve_symbol(s.symbol))
         try:
             quote = mds.get_stock_quote(s.symbol)
             current_price = quote["price"]
+            currency = quote.get("currency") or currency
             current_value = current_price * s.quantity
             invested = s.purchase_price * s.quantity
             gain_loss = current_value - invested
@@ -68,6 +70,7 @@ def list_holdings(db: Session, user_id: int = None) -> list:
             "quantity": s.quantity,
             "purchase_price": s.purchase_price,
             "current_price": current_price,
+            "currency": currency,
             "invested": s.purchase_price * s.quantity,
             "current_value": current_value,
             "gain_loss": gain_loss,
@@ -141,31 +144,35 @@ def update_holding(db: Session, stock_id: int, quantity: float = None,
 def get_summary(db: Session, user_id: int = None) -> dict:
     """Live portfolio analytics."""
     holdings = list_holdings(db, user_id)
-    total_invested = sum(h["invested"] for h in holdings)
-    total_value = sum(h["current_value"] for h in holdings)
+    # Totals are in USD. Adding rupees and dollars directly made a TCS.NS holding
+    # look ~85x bigger than it is. Holdings with no FX rate are left out and listed.
+    rates = {c: mds.fx_to_usd(c) for c in {h["currency"] for h in holdings}}
+    fx_missing = sorted(h["symbol"] for h in holdings if rates[h["currency"]] is None)
+    priced = [(h, rates[h["currency"]]) for h in holdings if rates[h["currency"]] is not None]
+    total_invested = sum(h["invested"] * fx for h, fx in priced)
+    total_value = sum(h["current_value"] * fx for h, fx in priced)
     total_gain_loss = total_value - total_invested
     total_gain_loss_pct = (total_gain_loss / total_invested * 100) if total_invested else 0.0
 
-    today_pl = sum(
-        (h["current_price"] - h["purchase_price"]) * h["quantity"] * 0  # placeholder for intraday calc
-        for h in holdings
-    )
     # Actual today's P/L: use change vs previous close
     today_pl = 0.0
-    for h in holdings:
+    for h, fx in priced:
         try:
             q = mds.get_stock_quote(h["symbol"])
-            today_pl += q["change"] * h["quantity"]
+            today_pl += (q["change"] or 0.0) * h["quantity"] * fx
         except Exception:
             pass
 
     # Allocation
     allocation = []
-    for h in holdings:
-        pct = (h["current_value"] / total_value * 100) if total_value else 0.0
-        allocation.append({"symbol": h["symbol"], "value": h["current_value"], "percentage": pct})
+    for h, fx in priced:
+        value = h["current_value"] * fx
+        pct = (value / total_value * 100) if total_value else 0.0
+        allocation.append({"symbol": h["symbol"], "value": value, "percentage": pct})
 
     return {
+        "base_currency": "USD",
+        "fx_missing": fx_missing,
         "total_invested": total_invested,
         "total_value": total_value,
         "total_gain_loss": total_gain_loss,

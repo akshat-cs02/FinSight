@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 from app.database import Prediction, User, get_db
 from app.security import get_current_admin, get_current_user, get_optional_user
 from app.services import prediction_service as preds
-from app.services.spot_pricing import scale_prediction
+from app.services.spot_pricing import scale_horizons, scale_prediction
+from app.utils.formatting import iso_utc
 from app.rate_limit import limiter
 from app.services.signal_service import get_multi_horizon_prediction
 
@@ -134,9 +135,7 @@ def get_prediction(
                 db.rollback()
 
     # Ensure timestamps have explicit UTC suffix so JS can parse them correctly
-    result["generated_at"] = result.get("generated_at", "").replace(" ", "T")
-    if result["generated_at"] and not result["generated_at"].endswith("Z"):
-        result["generated_at"] += "Z"
+    result["generated_at"] = iso_utc()
 
     # Spot metals proxied to futures → present prices on the spot scale.
     # (DB history above keeps the native futures values.)
@@ -146,7 +145,7 @@ def get_prediction(
     # Added alongside the flat AI fields so existing consumers keep working;
     # failure-tolerant so the core prediction still returns if horizons error.
     try:
-        mh = get_multi_horizon_prediction(result["symbol"])
+        mh = scale_horizons(result["symbol"], get_multi_horizon_prediction(result["symbol"]))
         result["horizons"] = mh.get("horizons")
         result["overall"] = mh.get("overall")
         result["regime"] = mh.get("regime")
@@ -166,7 +165,7 @@ def get_horizons(symbol: str, horizon: Optional[str] = Query(None, description="
     Intraday / Short / Mid / Long UI without running the heavy AI models.
     """
     try:
-        mh = get_multi_horizon_prediction(symbol.upper())
+        mh = scale_horizons(symbol.upper(), get_multi_horizon_prediction(symbol.upper()))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -187,14 +186,15 @@ def prediction_history(symbol: str, limit: int = Query(20, ge=1, le=100),
     Only returns entries where the signal CHANGED — consecutive same-signal rows
     (duplicates from before the dedup fix) are collapsed to the first occurrence.
     """
-    # Fetch a larger window oldest-first so we can detect signal transitions
+    # Take the NEWEST rows, then walk them oldest-first to detect transitions.
+    # (Ascending order + LIMIT kept returning the oldest rows forever.)
     raw = (
         db.query(Prediction)
         .filter(Prediction.symbol == symbol.upper())
-        .order_by(Prediction.created_at.asc())
+        .order_by(Prediction.created_at.desc())
         .limit(limit * 10)
         .all()
-    )
+    )[::-1]
 
     # Walk forward in time, keep only the first row of each consecutive signal run
     transitions: list = []
@@ -220,7 +220,7 @@ def prediction_history(symbol: str, limit: int = Query(20, ge=1, le=100),
                 "signal": r.signal,
                 "trend": r.trend_direction,
                 "models_used": r.models_used,
-                "created_at": (r.created_at.isoformat() + "Z") if r.created_at else None,
+                "created_at": iso_utc(r.created_at) if r.created_at else None,
             }
             for r in transitions
         ],

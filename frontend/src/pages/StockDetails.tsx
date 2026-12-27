@@ -81,6 +81,7 @@ function StockDetailsContent() {
 
     setErr(null)
     setInWatchlist(false)
+    setPaperTrade(null)   // levels belong to the previous symbol
 
     const fetchAll = () => {
       cache().getQuote(SYMBOL).catch((e) => { if (!cancelled) !quote && setErr(e.response?.data?.detail || e.message) })
@@ -336,15 +337,15 @@ function StockDetailsContent() {
         <div ref={metricsCardsRef} className="grid grid-cols-2 md:grid-cols-4 gap-2 sm:gap-3">
           <Lift className="card-flat card-layer rounded-xl p-3">
             <p className="eyebrow">Open</p>
-            <PriceDisplay price={quote.open} currency={currency} size="md" color="default" />
+            <PriceDisplay price={quote.open ?? quote.price} currency={currency} size="md" color="default" />
           </Lift>
           <Lift className="card-flat card-layer rounded-xl p-3">
             <p className="eyebrow">High</p>
-            <PriceDisplay price={quote.high} currency={currency} size="md" color="default" />
+            <PriceDisplay price={quote.high ?? quote.price} currency={currency} size="md" color="default" />
           </Lift>
           <Lift className="card-flat card-layer rounded-xl p-3">
             <p className="eyebrow">Low</p>
-            <PriceDisplay price={quote.low} currency={currency} size="md" color="default" />
+            <PriceDisplay price={quote.low ?? quote.price} currency={currency} size="md" color="default" />
           </Lift>
           <Lift className="card-flat card-layer rounded-xl p-3">
             <p className="eyebrow">Volume</p>
@@ -404,12 +405,14 @@ function StockDetailsContent() {
         }} />
         <div id="paper-trading">
           <PaperTrading
+            key={SYMBOL}
             symbol={SYMBOL}
             currency={currency}
             suggestedEntry={paperTrade?.entry}
             suggestedSl={paperTrade?.sl}
             suggestedTp={paperTrade?.tp}
             suggestedStrategy={paperTrade?.strategy}
+            suggestedSide={paperTrade?.side}
           />
         </div>
       </div>

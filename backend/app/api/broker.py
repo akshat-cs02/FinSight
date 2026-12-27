@@ -18,12 +18,11 @@ Gateway-facing (x-broker-token):
   GET    /api/broker/pending           — armed config + pending orders to execute
   POST   /api/broker/orders/report     — report PLACED/FILLED/CLOSED/REJECTED
 """
-from datetime import datetime, timezone
-import hashlib
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from typing import Literal
 from sqlalchemy.orm import Session
 
 from app.database import (
@@ -31,8 +30,9 @@ from app.database import (
     SessionLocal, get_db, _utcnow,
 )
 from app.rate_limit import limiter
-from app.security import get_current_user
+from app.security import get_current_admin, get_registered_user
 from app.services import broker_service
+from app.utils.formatting import iso_utc
 
 logger = logging.getLogger("tickerscope.broker.api")
 router = APIRouter()
@@ -43,11 +43,11 @@ class ConnectRequest(BaseModel):
     name: str = "MT5 Account"
     account_login: str | None = None
     server: str | None = None
-    mode: str = "DRY_RUN"                 # DRY_RUN / LIVE
-    default_lot: float = 0.1
-    max_lot: float = 0.5
-    max_positions: int = 5
-    daily_loss_limit: float = 10.0
+    mode: Literal["DRY_RUN", "LIVE"] = "DRY_RUN"
+    default_lot: float = Field(0.1, ge=0.01, le=100)
+    max_lot: float = Field(0.5, ge=0.01, le=100)
+    max_positions: int = Field(5, ge=1, le=100)
+    daily_loss_limit: float = Field(10.0, gt=0, le=100)
     allowlist: list[str] = []             # [] or ["ALL"] == all symbols
 
 
@@ -55,11 +55,11 @@ class UpdateAccountRequest(BaseModel):
     name: str | None = None
     account_login: str | None = None
     server: str | None = None
-    mode: str | None = None
-    default_lot: float | None = None
-    max_lot: float | None = None
-    max_positions: int | None = None
-    daily_loss_limit: float | None = None
+    mode: Literal["DRY_RUN", "LIVE"] | None = None
+    default_lot: float | None = Field(None, ge=0.01, le=100)
+    max_lot: float | None = Field(None, ge=0.01, le=100)
+    max_positions: int | None = Field(None, ge=1, le=100)
+    daily_loss_limit: float | None = Field(None, gt=0, le=100)
     allowlist: list[str] | None = None
 
 
@@ -106,8 +106,12 @@ def _account_from_token(request: Request, db: Session | None = None) -> BrokerAc
 
 # ── User endpoints ────────────────────────────────────────────────────────────
 @router.post("/connect")
-def connect_account(cfg: ConnectRequest, user=Depends(get_current_user), db: Session = Depends(get_db)):
+def connect_account(cfg: ConnectRequest, user=Depends(get_registered_user), db: Session = Depends(get_db)):
     """Create a broker connector. Returns the API token ONCE — store it in the gateway."""
+    if db.query(BrokerAccount).filter(
+        BrokerAccount.user_id == str(user.id), BrokerAccount.name == cfg.name
+    ).first():
+        raise HTTPException(status_code=409, detail=f"You already have a broker account named '{cfg.name}'")
     token = broker_service.generate_token()
     acct = BrokerAccount(
         user_id=str(user.id),
@@ -115,7 +119,7 @@ def connect_account(cfg: ConnectRequest, user=Depends(get_current_user), db: Ses
         platform="MT5",
         account_login=cfg.account_login,
         server=cfg.server,
-        mode="LIVE" if cfg.mode.upper() == "LIVE" else "DRY_RUN",
+        mode=cfg.mode,
         armed=False,
         status="DISCONNECTED",
         api_token_hash=broker_service.hash_token(token),
@@ -134,7 +138,7 @@ def connect_account(cfg: ConnectRequest, user=Depends(get_current_user), db: Ses
 
 
 @router.get("/accounts")
-def list_accounts(user=Depends(get_current_user), db: Session = Depends(get_db)):
+def list_accounts(user=Depends(get_registered_user), db: Session = Depends(get_db)):
     rows = db.query(BrokerAccount).filter(BrokerAccount.user_id == str(user.id)).all()
     return {"accounts": [broker_service.account_payload(r) for r in rows]}
 
@@ -142,7 +146,7 @@ def list_accounts(user=Depends(get_current_user), db: Session = Depends(get_db))
 @router.get("/status")
 def account_status(
     account_id: int = Query(..., description="Broker account id"),
-    user=Depends(get_current_user),
+    user=Depends(get_registered_user),
     db: Session = Depends(get_db),
 ):
     acct = _owned_for(user, account_id, db)
@@ -162,7 +166,7 @@ def _owned_for(user, account_id: int, db: Session) -> BrokerAccount:
 
 
 @router.post("/{acct_id}/arm")
-def arm_account(acct_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+def arm_account(acct_id: int, user=Depends(get_registered_user), db: Session = Depends(get_db)):
     acct = _owned_for(user, acct_id, db)
     acct.armed = True
     db.commit()
@@ -171,7 +175,7 @@ def arm_account(acct_id: int, user=Depends(get_current_user), db: Session = Depe
 
 
 @router.post("/{acct_id}/disarm")
-def disarm_account(acct_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+def disarm_account(acct_id: int, user=Depends(get_registered_user), db: Session = Depends(get_db)):
     acct = _owned_for(user, acct_id, db)
     acct.armed = False
     db.commit()
@@ -183,7 +187,7 @@ def disarm_account(acct_id: int, user=Depends(get_current_user), db: Session = D
 def update_account(
     acct_id: int,
     cfg: UpdateAccountRequest,
-    user=Depends(get_current_user),
+    user=Depends(get_registered_user),
     db: Session = Depends(get_db),
 ):
     acct = _owned_for(user, acct_id, db)
@@ -195,7 +199,7 @@ def update_account(
 
 
 @router.delete("/accounts/{acct_id}")
-def delete_account(acct_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+def delete_account(acct_id: int, user=Depends(get_registered_user), db: Session = Depends(get_db)):
     acct = _owned_for(user, acct_id, db)
     db.query(BrokerOrder).filter(BrokerOrder.broker_account_id == acct_id).delete()
     db.delete(acct)
@@ -208,7 +212,7 @@ def delete_account(acct_id: int, user=Depends(get_current_user), db: Session = D
 def list_orders(
     account_id: int = Query(...),
     limit: int = Query(50, ge=1, le=200),
-    user=Depends(get_current_user),
+    user=Depends(get_registered_user),
     db: Session = Depends(get_db),
 ):
     _owned_for(user, account_id, db)
@@ -217,7 +221,7 @@ def list_orders(
 
 
 @router.get("/mappings")
-def list_mappings(user=Depends(get_current_user), db: Session = Depends(get_db)):
+def list_mappings(user=Depends(get_registered_user), db: Session = Depends(get_db)):
     broker_service.seed_symbol_mappings(db)
     rows = db.query(BrokerSymbolMap).order_by(BrokerSymbolMap.symbol).all()
     return {"mappings": [
@@ -228,7 +232,7 @@ def list_mappings(user=Depends(get_current_user), db: Session = Depends(get_db))
 
 @router.put("/mappings/{symbol}")
 def update_mapping(symbol: str, cfg: MappingRequest,
-                   user=Depends(get_current_user), db: Session = Depends(get_db)):
+                   admin=Depends(get_current_admin), db: Session = Depends(get_db)):
     row = db.query(BrokerSymbolMap).filter(BrokerSymbolMap.symbol == symbol.upper()).first()
     if not row:
         row = BrokerSymbolMap(symbol=symbol.upper())
@@ -251,7 +255,7 @@ def heartbeat(request: Request, db: Session = Depends(get_db)):
         acct.gateway_ip = request.client.host
     db.commit()
     return {"ok": True, "account_id": acct.id, "armed": acct.armed,
-            "heartbeat_at": acct.last_heartbeat.isoformat() + "Z"}
+            "heartbeat_at": iso_utc(acct.last_heartbeat)}
 
 
 @router.get("/pending")
@@ -262,7 +266,7 @@ def pending(request: Request, db: Session = Depends(get_db)):
     return {
         "account": broker_service.account_payload(acct),
         "orders": [broker_service.order_summary(o) for o in rows],
-        "now": datetime.now(timezone.utc).isoformat() + "Z",
+        "now": iso_utc(),
     }
 
 

@@ -54,7 +54,7 @@ def get_ohlcv(
     yf_interval = _OHLCV_INTERVAL_MAP.get(interval, "1d")
     period_map = {
         "1m": "5d", "5m": "30d", "15m": "60d", "30m": "60d",
-        "1h": "365d", "1d": "365d", "1wk": "365d", "1mo": "365d",
+        "1h": "365d", "1d": "2y", "1wk": "10y", "1mo": "max",
     }
     period = period_map.get(yf_interval, "365d")
 
@@ -82,7 +82,7 @@ def get_ohlcv(
             # Global indices that the search sometimes returns bare
             "NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "SENSEX": "^BSESN",
         }
-        yf_symbol = _INDEX_ALIASES.get(symbol.upper(), symbol.upper())
+        yf_symbol = _INDEX_ALIASES.get(symbol.upper()) or mds.resolve_symbol(symbol)
 
         _exec = ThreadPoolExecutor(max_workers=1)
         _future = _exec.submit(
@@ -100,7 +100,8 @@ def get_ohlcv(
             raise HTTPException(status_code=404, detail=f"No OHLCV data for {symbol}")
 
         df.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in df.columns]
-        df = df[["open", "high", "low", "close", "volume"]].tail(limit)
+        df = df[["open", "high", "low", "close", "volume"]]
+        df = df.dropna(subset=["open", "high", "low", "close"]).tail(limit)
 
         candles = []
         for ts, row in df.iterrows():
@@ -111,7 +112,7 @@ def get_ohlcv(
                 "high":   round(float(row["high"]), 6),
                 "low":    round(float(row["low"]), 6),
                 "close":  round(float(row["close"]), 6),
-                "volume": int(row["volume"]) if row["volume"] else 0,
+                "volume": int(row["volume"]) if row["volume"] == row["volume"] else 0,
             })
 
         return {"symbol": symbol.upper(), "interval": interval, "candles": candles, "count": len(candles)}

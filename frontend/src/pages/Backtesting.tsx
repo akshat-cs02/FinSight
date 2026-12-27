@@ -181,7 +181,7 @@ function StrategyTooltip({ desc }: { desc: string }) {
 export default function BacktestingPage() {
   const [symbol, setSymbol] = useState('AAPL')
   const [interval, setIntervalVal] = useState<'15m' | '30m' | '1h'>('15m')
-  const [period, setPeriod] = useState('2y')
+  const [period, setPeriod] = useState('2mo')  // must be offered for the 15m default
   const [capital, setCapital] = useState('10000')
   const [allowShort, setAllowShort] = useState(false)
   const [filterNews, setFilterNews] = useState(true)
